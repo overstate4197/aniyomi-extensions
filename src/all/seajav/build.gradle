@@ -1,0 +1,8 @@
+ext {
+    extName = 'Seajav'
+    extClass = '.Seajav'
+    extVersionCode = 1
+    isNsfw = true
+}
+
+apply from: "$rootDir/common.gradle"
