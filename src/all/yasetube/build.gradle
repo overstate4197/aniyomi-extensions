@@ -1,0 +1,8 @@
+ext {
+    extName = 'Yasetube'
+    extClass = '.Yasetube'
+    extVersionCode = 1
+    isNsfw = true
+}
+
+apply from: "$rootDir/common.gradle"
