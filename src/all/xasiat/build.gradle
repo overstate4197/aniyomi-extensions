@@ -1,0 +1,8 @@
+ext {
+    extName = 'Xasiat'
+    extClass = '.Xasiat'
+    extVersionCode = 6
+    isNsfw = true
+}
+
+apply from: "$rootDir/common.gradle"

@@ -1,0 +1,8 @@
+ext {
+    extName = 'AV01'
+    extClass = '.Av01'
+    extVersionCode = 7
+    isNsfw = true
+}
+
+apply from: "$rootDir/common.gradle"
