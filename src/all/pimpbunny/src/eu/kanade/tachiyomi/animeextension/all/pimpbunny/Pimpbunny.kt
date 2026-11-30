@@ -75,7 +75,8 @@ class Pimpbunny : AnimeHttpSource() {
     }
 
     private fun parseListing(response: Response): AnimesPage {
-        val document = response.asJsoup()
+        val html = response.body.string()
+        val document = org.jsoup.Jsoup.parse(html, response.request.url.toString())
         val seen = mutableSetOf<String>()
         val anime = mutableListOf<SAnime>()
 
@@ -98,6 +99,13 @@ class Pimpbunny : AnimeHttpSource() {
             }
         }
 
+        // TEMP DIAGNOSTIC (v14.2, remove once resolved): v14.1 showed
+        // "no results" on-device for every listing. When nothing was
+        // parsed, surface what the app actually received as an error.
+        if (anime.isEmpty()) {
+            throw RuntimeException(diagnoseListing(response, html, document))
+        }
+
         val currentPage = PAGE_NUM_REGEX.find(response.request.url.encodedPath)
             ?.groupValues?.get(1)?.toIntOrNull() ?: 1
         val hasNext = document.select("a[href]").any { anchor ->
@@ -113,6 +121,28 @@ class Pimpbunny : AnimeHttpSource() {
                 href.contains("/${currentPage + 1}/")
         }
         return AnimesPage(anime, hasNext)
+    }
+
+    /** TEMP DIAGNOSTIC (v14.2): see parseListing. Reports the HTTP
+     *  status, page title, marker counts and the markup context of
+     *  the first thumbnail URL, so a bot-check page, a markup change
+     *  and a selector miss are distinguishable from one screenshot. */
+    private fun diagnoseListing(
+        response: Response,
+        html: String,
+        document: org.jsoup.nodes.Document,
+    ): String {
+        val shots = Regex("videos_screenshots").findAll(html).count()
+        val vids = Regex("/ja/videos/").findAll(html).count()
+        val idx = html.indexOf("videos_screenshots")
+        val ctx = if (idx >= 0) {
+            html.substring(maxOf(0, idx - 130), idx + 30)
+                .replace(Regex("\\s+"), " ")
+        } else {
+            document.text().take(130)
+        }
+        return "PBDBG code=${response.code} len=${html.length} " +
+            "title=${document.title().take(44)} | shots=$shots vids=$vids | $ctx"
     }
 
     /** KVS thumbnails are lazy-loaded: the real URL is in
@@ -317,7 +347,7 @@ class Pimpbunny : AnimeHttpSource() {
     }
 
     companion object {
-        private val SLUG_REGEX = Regex("""/ja/videos/([^/?#]+)/""")
+        private val SLUG_REGEX = Regex("""/ja/videos/([^/?#]+)/?""")
         private val MODEL_REGEX = Regex("""/ja/(?:onlyfans-creators|models)/[^/?#]+/""")
         private val PAGE_NUM_REGEX = Regex("""/(\d+)/$""")
         private val HEIGHT_REGEX = Regex("""(\d{3,4})p""")
