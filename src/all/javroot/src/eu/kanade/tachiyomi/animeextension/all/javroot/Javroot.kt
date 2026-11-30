@@ -7,12 +7,17 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Javroot (javroot.com) — Maccms v10, custom "mtav" theme.
@@ -33,6 +38,10 @@ import java.net.URLEncoder
  *  (b) article.post-grid — detail link with img.lazyload[data-src],
  *      title in the img alt
  * Listings carry 24 cards per page.
+ *
+ * Zone-3 covers are AES-128-ECB encrypted JPEGs on
+ * img.dd.bcdfga.com (the site decrypts them in a Web Worker);
+ * animeDetailsParse decodes the opened title's cover inline.
  *
  * Playback: the play page /vod/play/id/<id>/sid/1/nid/1/ holds
  * `var uul = '...'` in its static HTML:
@@ -178,28 +187,74 @@ class Javroot : AnimeHttpSource() {
         return SAnime.create().apply {
             title = document.selectFirst("h1.entry-title")?.text()?.trim()
                 ?: document.title().substringBefore(" - ").trim()
-            // NOTE: no thumbnail_url here on purpose: keep the listing
-            // thumbnail (it is the same cover as og:image anyway).
+            // NOTE: zones 1/2 set no thumbnail_url here on purpose:
+            // keep the listing thumbnail (same cover as og:image).
+            // Zone 3 is the exception: its covers are AES-encrypted
+            // (see decryptedCoverDataUri), so decode the cover inline
+            // for the details screen and the library.
+            val ogImage = document.selectFirst("meta[property=og:image]")
+                ?.attr("content").orEmpty()
+            if (ogImage.contains("bcdfga.com")) {
+                thumbnail_url = runCatching {
+                    decryptedCoverDataUri(ogImage)
+                }.getOrNull()
+            }
             status = SAnime.COMPLETED
         }
+    }
+
+    /**
+     * Zone 3's cover CDN (img.dd.bcdfga.com) serves every cover as
+     * an AES-128-ECB (NoPadding) encrypted JPEG. The site's own
+     * /template/PicWor.js decrypts them in a Web Worker for the
+     * browser (key hardcoded there); the app's image loader cannot
+     * decode the raw ciphertext, so zone-3 covers never render from
+     * their URL — verified on-device 2026-11-30 (in-app fetch
+     * returns 200 with non-image bytes) and by decrypting a cover
+     * off-device into a valid 800x538 JPEG. Listing cards keep the
+     * raw URL (decoding 24 covers per page is too heavy); this
+     * decodes the single cover of the opened title instead.
+     */
+    private fun decryptedCoverDataUri(url: String): String? {
+        val cipherBytes = client.newCall(GET(url, headers)).execute()
+            .use { it.body.bytes() }
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(COVER_KEY.toByteArray(Charsets.UTF_8), "AES"),
+        )
+        val plain = cipher.doFinal(cipherBytes)
+        // Trim the zero padding after the JPEG end-of-image marker.
+        var end = plain.size
+        for (i in plain.size - 2 downTo 0) {
+            if (plain[i] == 0xFF.toByte() && plain[i + 1] == 0xD9.toByte()) {
+                end = i + 2
+                break
+            }
+        }
+        val bitmap = BitmapFactory.decodeByteArray(plain, 0, end)
+            ?: return null
+        val scaled = if (bitmap.width > COVER_WIDTH) {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                COVER_WIDTH,
+                (bitmap.height * COVER_WIDTH.toFloat() / bitmap.width)
+                    .toInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            bitmap
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+        return "data:image/jpeg;base64," +
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
     // ============================== Episodes ==============================
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-        // TEMP DIAGNOSTIC (v14.2, remove once resolved): zone-3 covers
-        // live on img.dd.bcdfga.com, which serves them as
-        // application/octet-stream, and they never render in the app
-        // even though the listing parser extracts them fine (verified
-        // off-device against the real page). For titles whose
-        // og:image sits on that host, probe the image from inside
-        // the app and surface the result as an error message.
-        val ogImage = document.selectFirst("meta[property=og:image]")
-            ?.attr("content").orEmpty()
-        if (ogImage.contains("bcdfga.com")) {
-            throw RuntimeException(diagnoseZone3Thumb(ogImage))
-        }
         val seen = mutableSetOf<String>()
         val episodes = document.select("a[href*=/vod/play/id/]").mapNotNull { link ->
             val href = link.attr("abs:href")
@@ -224,42 +279,6 @@ class Javroot : AnimeHttpSource() {
         )
     }
 
-    /** TEMP DIAGNOSTIC (v14.2): see episodeListParse. Reports what
-     *  the listing parser extracts for zone 3 right now, plus how an
-     *  in-app fetch of the cover itself answers via the source
-     *  client and via a bare OkHttp client. */
-    private fun diagnoseZone3Thumb(imgUrl: String): String {
-        val out = StringBuilder("JRDBG img=")
-            .append(imgUrl.substringAfter("://").take(56))
-        runCatching {
-            val listing = client.newCall(
-                GET("$baseUrl/vod/show/id/24/page/1/", headers),
-            ).execute().use { it.asJsoup() }
-            val thumb = listing.selectFirst("div.video-img-box")
-                ?.selectFirst("img")?.attr("abs:data-cover")
-            out.append(" | parse: ").append(thumb?.take(56) ?: "none")
-        }.onFailure {
-            out.append(" | parse ERR: ").append(it.message?.take(56))
-        }
-        out.append(" | srcClient: ")
-            .append(probeImage(client, GET(imgUrl, headers)))
-        out.append(" | bareClient: ")
-            .append(probeImage(OkHttpClient(), Request.Builder().url(imgUrl).build()))
-        return out.toString()
-    }
-
-    private fun probeImage(httpClient: OkHttpClient, request: Request): String =
-        runCatching {
-            httpClient.newCall(request).execute().use { resp ->
-                val bytes = resp.body.bytes()
-                val head = bytes.take(4).joinToString(" ") { "%02X".format(it) }
-                "code=${resp.code} type=${resp.header("Content-Type")} " +
-                    "bytes=${bytes.size} head=$head"
-            }
-        }.getOrElse {
-            "ERR ${it.javaClass.simpleName}: ${it.message?.take(72)}"
-        }
-
     // ============================== Videos ==============================
 
     override fun videoListRequest(episode: SEpisode): Request =
@@ -283,6 +302,9 @@ class Javroot : AnimeHttpSource() {
 
     companion object {
         private const val DEFAULT_ZONE = 22
+        // Zone-3 cover AES key, hardcoded in the site's PicWor.js.
+        private const val COVER_KEY = "Jui7X#cdleN^3eZb"
+        private const val COVER_WIDTH = 300
         private val ID_REGEX = Regex("""/vod/(?:detail|play)/id/(\d+)""")
         private val PLAY_REGEX = Regex("""/vod/play/id/(\d+)/sid/(\d+)/nid/(\d+)""")
         private val UUL_REGEX = Regex("""var\s+uul\s*=\s*'([^']+)'""")
