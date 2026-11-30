@@ -110,6 +110,10 @@ class Yasetube : AnimeHttpSource() {
             }
             return GET(builder.build().toString(), headers)
         }
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.value().orEmpty()
+        if (query.isBlank() && sort.isNotEmpty()) {
+            return GET(filterUrl(sort, page), headers)
+        }
         val builder = baseUrl.toHttpUrl().newBuilder()
         if (page > 1) {
             builder.addPathSegment("page")
@@ -121,7 +125,20 @@ class Yasetube : AnimeHttpSource() {
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(CategoryFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(CategoryFilter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（キーワードなし時）",
+        arrayOf("指定なし", "最新", "人気", "最多再生"),
+    ) {
+        // The site's own sort UI offers exactly latest / popular /
+        // most-viewed / longest / random; most-viewed is a real,
+        // distinct ranking (verified 2026-11-30). Longest is a
+        // duration sort and random is non-deterministic, so only
+        // most-viewed is added here.
+        fun value(): String = arrayOf("", "latest", "popular", "most-viewed")[state]
+    }
 
     private class CategoryFilter : AnimeFilter.Select<String>(
         "カテゴリ",

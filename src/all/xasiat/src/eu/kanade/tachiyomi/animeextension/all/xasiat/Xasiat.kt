@@ -114,8 +114,8 @@ class Xasiat : AnimeHttpSource() {
         val hasNext = document.select("a[href]").any { anchor ->
             val href = anchor.attr("abs:href")
             val inSection = href.contains("latest-updates") ||
-                href.contains("most-popular") || href.contains("search") ||
-                href.contains("categories")
+                href.contains("most-popular") || href.contains("top-rated") ||
+                href.contains("search") || href.contains("categories")
             if (!inSection) return@any false
             val text = anchor.text().trim()
             text == "次へ" || text.equals("next", ignoreCase = true) ||
@@ -154,6 +154,19 @@ class Xasiat : AnimeHttpSource() {
                 if (page > 1) "?from=$page" else ""
             return GET(url, headers)
         }
+        if (query.isBlank()) {
+            // Keyword-less browsing with the sort filter: KVS period
+            // rankings are real via ?sort_by= (verified 2026-11-30:
+            // video_viewed_today/week/month and rating_today each
+            // return sets disjoint from the all-time lists).
+            val sort = filters.filterIsInstance<SortFilter>().firstOrNull()
+            val section = sort?.section() ?: "latest-updates"
+            val sortBy = sort?.sortBy().orEmpty()
+            val url = StringBuilder("$baseUrl/ja/$section/")
+            if (page > 1) url.append("$page/")
+            if (sortBy.isNotEmpty()) url.append("?sort_by=$sortBy")
+            return GET(url.toString(), headers)
+        }
         // KVS search: /ja/search/<query>/ with spaces as "-"; paging is
         // ?from_videos=<page> (the /<page>/ path form 404s — verified).
         val builder = baseUrl.toHttpUrl().newBuilder()
@@ -167,7 +180,26 @@ class Xasiat : AnimeHttpSource() {
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(CategoryFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(CategoryFilter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（キーワードなし時）",
+        arrayOf(
+            "最新", "人気・全期間", "人気・今日", "人気・今週", "人気・今月",
+            "高評価・全期間", "高評価・今日",
+        ),
+    ) {
+        fun section(): String = arrayOf(
+            "latest-updates", "most-popular", "most-popular", "most-popular",
+            "most-popular", "top-rated", "top-rated",
+        )[state]
+
+        fun sortBy(): String = arrayOf(
+            "", "", "video_viewed_today", "video_viewed_week",
+            "video_viewed_month", "", "rating_today",
+        )[state]
+    }
 
     private class CategoryFilter : AnimeFilter.Select<String>(
         "カテゴリ",

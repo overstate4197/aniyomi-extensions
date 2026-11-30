@@ -29,8 +29,17 @@ import java.net.URLEncoder
  * <img class="img"> inside a.display, kedou/vod cards a div.img
  * background-image (both handled in parseListing).
  *
- * Latest = main section listing; Popular = kedou top-rated listing
- * (the main section has no popularity sort). Search uses the site's
+ * Latest = main section's true chronological listing (category
+ * slug "latest"; the "hd" listing used through v14.2 is an HD-only
+ * subset). Popular = kedou top-rated listing. The main section
+ * has a full ranking menu at /video/category/<slug>/<page>
+ * (hot-list 当前最热， top-list 本月最热， top-last 上月最热，
+ * recent-rating 最近得分， month-discuss 本月讨论， top-favorite
+ * 本月收藏， most-favorite 收藏最多， recent-favorite 最近加精 —
+ * all verified distinct 2026-11-30), and kedou has KVS sorts at
+ * /videos/<sort>/<page> (most-popular and latest-updates are real;
+ * the plain /videos listing equals top-rated). Both are offered
+ * as browse filters. Search uses the site's
  * /search?keywords=<q>&page=<n> with an optional &category= facet;
  * with an empty query the section filter browses that section.
  *
@@ -63,7 +72,7 @@ class Porny91 : AnimeHttpSource() {
     override fun popularAnimeParse(response: Response): AnimesPage = parseListing(response)
 
     override fun latestUpdatesRequest(page: Int): Request =
-        GET("$baseUrl/video/category/hd/$page", headers)
+        GET("$baseUrl/video/category/latest/$page", headers)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseListing(response)
 
@@ -104,14 +113,19 @@ class Porny91 : AnimeHttpSource() {
         val q = query.trim()
         if (q.isEmpty()) {
             // Browse mode: no keyword, just open the chosen section.
+            val mainSort = filters.filterIsInstance<MainSortFilter>().firstOrNull()
+                ?.slug().orEmpty()
+            val kedouSort = filters.filterIsInstance<KedouSortFilter>().firstOrNull()
+                ?.path().orEmpty()
             val url = when (section) {
-                "kedou" -> if (kedouCat.isNotEmpty()) {
-                    "$baseUrl/videos/categories/$kedouCat?page=$page"
-                } else {
-                    "$baseUrl/videos?page=$page"
+                "kedou" -> when {
+                    kedouCat.isNotEmpty() ->
+                        "$baseUrl/videos/categories/$kedouCat?page=$page"
+                    kedouSort.isNotEmpty() -> "$baseUrl/videos/$kedouSort/$page"
+                    else -> "$baseUrl/videos?page=$page"
                 }
                 "vod" -> "$baseUrl/vod?page=$page"
-                else -> "$baseUrl/video/category/hd/$page"
+                else -> "$baseUrl/video/category/${mainSort.ifEmpty { "hd" }}/$page"
             }
             return GET(url, headers)
         }
@@ -128,13 +142,39 @@ class Porny91 : AnimeHttpSource() {
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
     override fun getFilterList(): AnimeFilterList =
-        AnimeFilterList(SectionFilter(), KedouCategoryFilter())
+        AnimeFilterList(
+            SectionFilter(),
+            MainSortFilter(),
+            KedouSortFilter(),
+            KedouCategoryFilter(),
+        )
 
     private class SectionFilter : AnimeFilter.Select<String>(
         "セクション",
         arrayOf("全部", "91视频", "蝌蚪", "精品"),
     ) {
         fun section(): String = arrayOf("all", "main", "kedou", "vod")[state]
+    }
+
+    private class MainSortFilter : AnimeFilter.Select<String>(
+        "91视频ランキング（セクション=全部/91视频・キーワードなし時）",
+        arrayOf(
+            "指定なし（HD）", "最新", "当前最热", "本月最热", "上月最热",
+            "最近得分", "本月讨论", "本月收藏", "收藏最多", "最近加精",
+        ),
+    ) {
+        fun slug(): String = arrayOf(
+            "", "latest", "hot-list", "top-list", "top-last",
+            "recent-rating", "month-discuss", "top-favorite",
+            "most-favorite", "recent-favorite",
+        )[state]
+    }
+
+    private class KedouSortFilter : AnimeFilter.Select<String>(
+        "蝌蚪ソート（セクション=蝌蚪・カテゴリなし時）",
+        arrayOf("指定なし（高評価）", "人気", "最新"),
+    ) {
+        fun path(): String = arrayOf("", "most-popular", "latest-updates")[state]
     }
 
     private class KedouCategoryFilter : AnimeFilter.Select<String>(

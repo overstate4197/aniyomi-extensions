@@ -9,7 +9,9 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.lib.unpacker.Unpacker
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.util.asJsoup
+import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -42,7 +44,22 @@ class Aivfree : AnimeHttpSource() {
 
     // ============================== Listing ==============================
 
-    override fun popularAnimeRequest(page: Int): Request = GET(listingUrl(page), headers)
+    override fun popularAnimeRequest(page: Int): Request {
+        // Most-viewed: the site's own sort UI (the dle_change_sort
+        // form) POSTs these fields to the listing URL and the POST
+        // response IS the sorted listing — there is no GET form
+        // (/sort/ URLs 404, query params are ignored, no cookie
+        // persistence). Verified 2026-11-30: page 1 is fully
+        // disjoint from the latest list, page 2 is the same POST
+        // to /page/2/.
+        val body = FormBody.Builder()
+            .add("dlenewssortby", "news_read")
+            .add("dledirection", "desc")
+            .add("set_new_sort", "dle_sort_main")
+            .add("set_direction_sort", "dle_direction_main")
+            .build()
+        return POST(listingUrl(page), headers, body)
+    }
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseListing(response)
 

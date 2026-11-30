@@ -9,6 +9,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.net.URLEncoder
@@ -131,7 +132,12 @@ class Javroot : AnimeHttpSource() {
             return GET("$baseUrl/vod/show/class/$enc/id/1/page/$page/", headers)
         }
         val zone = filters.filterIsInstance<ZoneFilter>().firstOrNull()?.zone() ?: DEFAULT_ZONE
-        return GET("$baseUrl/vod/show/id/$zone/page/$page/", headers)
+        val by = filters.filterIsInstance<SortFilter>().firstOrNull()?.by().orEmpty()
+        return if (by.isEmpty()) {
+            GET("$baseUrl/vod/show/id/$zone/page/$page/", headers)
+        } else {
+            GET("$baseUrl/vod/show/by/$by/id/$zone/page/$page/", headers)
+        }
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage {
@@ -139,7 +145,17 @@ class Javroot : AnimeHttpSource() {
         return parseListing(response, if (isSearch) 8 else 24)
     }
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(ZoneFilter(), ClassFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(ZoneFilter(), SortFilter(), ClassFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（キーワードなし時）",
+        arrayOf("新着順", "人気・全期間", "人気・今日", "人気・今週", "人気・今月"),
+    ) {
+        // Maccms sort fields; hits_day / hits_week / hits_month each
+        // return a distinct period ranking (verified 2026-11-30).
+        fun by(): String = arrayOf("", "hits", "hits_day", "hits_week", "hits_month")[state]
+    }
 
     private class ZoneFilter : AnimeFilter.Select<String>(
         "ゾーン（キーワードなし時）",
@@ -172,6 +188,18 @@ class Javroot : AnimeHttpSource() {
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
+        // TEMP DIAGNOSTIC (v14.2, remove once resolved): zone-3 covers
+        // live on img.dd.bcdfga.com, which serves them as
+        // application/octet-stream, and they never render in the app
+        // even though the listing parser extracts them fine (verified
+        // off-device against the real page). For titles whose
+        // og:image sits on that host, probe the image from inside
+        // the app and surface the result as an error message.
+        val ogImage = document.selectFirst("meta[property=og:image]")
+            ?.attr("content").orEmpty()
+        if (ogImage.contains("bcdfga.com")) {
+            throw RuntimeException(diagnoseZone3Thumb(ogImage))
+        }
         val seen = mutableSetOf<String>()
         val episodes = document.select("a[href*=/vod/play/id/]").mapNotNull { link ->
             val href = link.attr("abs:href")
@@ -195,6 +223,42 @@ class Javroot : AnimeHttpSource() {
             },
         )
     }
+
+    /** TEMP DIAGNOSTIC (v14.2): see episodeListParse. Reports what
+     *  the listing parser extracts for zone 3 right now, plus how an
+     *  in-app fetch of the cover itself answers via the source
+     *  client and via a bare OkHttp client. */
+    private fun diagnoseZone3Thumb(imgUrl: String): String {
+        val out = StringBuilder("JRDBG img=")
+            .append(imgUrl.substringAfter("://").take(56))
+        runCatching {
+            val listing = client.newCall(
+                GET("$baseUrl/vod/show/id/24/page/1/", headers),
+            ).execute().use { it.asJsoup() }
+            val thumb = listing.selectFirst("div.video-img-box")
+                ?.selectFirst("img")?.attr("abs:data-cover")
+            out.append(" | parse: ").append(thumb?.take(56) ?: "none")
+        }.onFailure {
+            out.append(" | parse ERR: ").append(it.message?.take(56))
+        }
+        out.append(" | srcClient: ")
+            .append(probeImage(client, GET(imgUrl, headers)))
+        out.append(" | bareClient: ")
+            .append(probeImage(OkHttpClient(), Request.Builder().url(imgUrl).build()))
+        return out.toString()
+    }
+
+    private fun probeImage(httpClient: OkHttpClient, request: Request): String =
+        runCatching {
+            httpClient.newCall(request).execute().use { resp ->
+                val bytes = resp.body.bytes()
+                val head = bytes.take(4).joinToString(" ") { "%02X".format(it) }
+                "code=${resp.code} type=${resp.header("Content-Type")} " +
+                    "bytes=${bytes.size} head=$head"
+            }
+        }.getOrElse {
+            "ERR ${it.javaClass.simpleName}: ${it.message?.take(72)}"
+        }
 
     // ============================== Videos ==============================
 

@@ -34,8 +34,12 @@ import java.net.URLEncoder
  *             In all sampled videos vip_locked was false and no
  *             guest quota was actually enforced.
  *
- * Latest = content sort=new, Popular = sort=hot. A selected
- * category filter browses that category instead of searching.
+ * Latest = content sort=new, Popular = sort=hot. The API also
+ * has two real rankings (the site's own sort buttons, verified
+ * 2026-11-30 with disjoint, stably-paging result sets):
+ * sort=like （好评） and sort=views （最多观看， all-time). They are
+ * offered through the sort filter; a selected category filter
+ * browses that category instead of searching.
  */
 class Rb91 : AnimeHttpSource() {
 
@@ -91,8 +95,12 @@ class Rb91 : AnimeHttpSource() {
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val category = filters.filterIsInstance<CategoryFilter>().firstOrNull()
         val slug = category?.slug().orEmpty()
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.value() ?: "new"
         if (slug.isNotEmpty()) {
-            return GET(contentUrl(slug, "new", page), headers)
+            return GET(contentUrl(slug, sort, page), headers)
+        }
+        if (query.isBlank()) {
+            return GET(contentUrl(null, sort, page), headers)
         }
         val q = URLEncoder.encode(query.trim(), "UTF-8")
         return GET(
@@ -103,7 +111,15 @@ class Rb91 : AnimeHttpSource() {
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseApiListing(response)
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(CategoryFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(CategoryFilter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（検索時は無効）",
+        arrayOf("新着", "人気", "高評価", "最多再生"),
+    ) {
+        fun value(): String = arrayOf("new", "hot", "like", "views")[state]
+    }
 
     private class CategoryFilter : AnimeFilter.Select<String>(
         "カテゴリ",

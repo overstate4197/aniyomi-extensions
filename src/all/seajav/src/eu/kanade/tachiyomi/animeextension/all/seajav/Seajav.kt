@@ -27,8 +27,11 @@ import java.net.URLEncoder
  *  - listing cards: div.thumbnail, 16 per page; the cover is
  *    img.lozad's `src` (data-src can be a placeholder on the homepage).
  *
- * The site has no popular/ranking listing, so the Popular tab maps
- * to the same 最新影片 listing as Latest.
+ * Rankings exist via the site's own rewrite (verified
+ * 2026-11-30): /show/<cat>/by/<time|hits|score>.html, paged
+ * /show/<cat>/by/<x>/page/<n>.html. The Popular tab is category
+ * 99 by hits; the same sorts apply to category browsing through
+ * the sort filter.
  *
  * Playback (Maccms standard): the video page carries an inline
  * `var player_aaaa={...}` JSON whose `url` field is the stream.
@@ -49,7 +52,7 @@ class Seajav : AnimeHttpSource() {
     // ============================== Listing ==============================
 
     override fun popularAnimeRequest(page: Int): Request =
-        GET(categoryUrl(99, page), headers)
+        GET(sortedUrl(99, "hits", page), headers)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseListing(response)
 
@@ -60,6 +63,13 @@ class Seajav : AnimeHttpSource() {
 
     private fun categoryUrl(id: Int, page: Int): String =
         if (page <= 1) "$baseUrl/categories/$id.html" else "$baseUrl/categories/$id-$page.html"
+
+    private fun sortedUrl(id: Int, by: String, page: Int): String =
+        if (page <= 1) {
+            "$baseUrl/show/$id/by/$by.html"
+        } else {
+            "$baseUrl/show/$id/by/$by/page/$page.html"
+        }
 
     private fun parseListing(response: Response): AnimesPage {
         val document = response.asJsoup()
@@ -96,7 +106,12 @@ class Seajav : AnimeHttpSource() {
         val category = filters.filterIsInstance<CategoryFilter>().firstOrNull()
         val catId = category?.id() ?: 0
         if (catId != 0) {
-            return GET(categoryUrl(catId, page), headers)
+            val by = filters.filterIsInstance<SortFilter>().firstOrNull()?.by().orEmpty()
+            return if (by.isEmpty()) {
+                GET(categoryUrl(catId, page), headers)
+            } else {
+                GET(sortedUrl(catId, by, page), headers)
+            }
         }
         val q = query.trim()
         val url = if (page <= 1) {
@@ -109,7 +124,17 @@ class Seajav : AnimeHttpSource() {
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(CategoryFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(CategoryFilter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（カテゴリ選択時）",
+        arrayOf("新着順", "人気順", "高評価順"),
+    ) {
+        // "" keeps the plain category URL; hits/score use the
+        // /show/<cat>/by/<x>.html rewrite (verified 2026-11-30).
+        fun by(): String = arrayOf("", "hits", "score")[state]
+    }
 
     private class CategoryFilter : AnimeFilter.Select<String>(
         "カテゴリ",

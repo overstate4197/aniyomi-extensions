@@ -25,6 +25,9 @@ import java.net.URLEncoder
  * URL layout (the /en/ prefix is the UI language; IDs are shared):
  *  - latest:  /en/video/index, paged /en/video/index/page/<n>
  *  - popular: /en/video/index/sort/30hot, paged .../page/<n>
+ *    (also real, verified 2026-11-30: sort/90hot and sort/hot —
+ *    the all-time list; every other <n>hot value silently falls
+ *    back to the latest listing, so they are NOT offered)
  *  - types:   /en/video/index/type/<slug>, paged .../page/<n>
  *  - search:  /en/video/index/search/<q>, paged .../page/<n>
  *    (out-of-range search pages return 404 on the site itself)
@@ -112,13 +115,25 @@ open class Porn78 : AnimeHttpSource() {
         if (type.isNotEmpty()) {
             return GET(paged("$baseUrl/en/video/index/type/$type", page), headers)
         }
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.value().orEmpty()
+        if (sort.isNotEmpty() && query.isBlank()) {
+            return GET(paged("$baseUrl/en/video/index/sort/$sort", page), headers)
+        }
         val q = URLEncoder.encode(query.trim(), "UTF-8")
         return GET(paged("$baseUrl/en/video/index/search/$q", page), headers)
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(TypeFilter(types))
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(TypeFilter(types), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（タイプ未選択・キーワードなし時）",
+        arrayOf("指定なし", "人気・30日", "人気・90日", "人気・全期間"),
+    ) {
+        fun value(): String = arrayOf("", "30hot", "90hot", "hot")[state]
+    }
 
     protected class TypeFilter(
         private val types: List<Pair<String, String>>,

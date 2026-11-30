@@ -56,11 +56,33 @@ class Spankbang : AnimeHttpSource() {
         if (slugs.isNotEmpty()) {
             return GET("$baseUrl/s/${slugs.joinToString("+")}/$page/?o=all", headers)
         }
+        val period = filters.filterIsInstance<SortFilter>().firstOrNull()?.period().orEmpty()
+        if (query.isBlank() && period.isNotEmpty()) {
+            val suffix = if (period == "all") "" else "?p=$period"
+            val url = if (page <= 1) {
+                "$baseUrl/most_popular/$suffix"
+            } else {
+                "$baseUrl/most_popular/$page/$suffix"
+            }
+            return GET(url, headers)
+        }
         val encoded = query.trim().replace(" ", "+")
         return GET("$baseUrl/s/$encoded/$page/?o=all", headers)
     }
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(TagFilter(), Tag2Filter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(TagFilter(), Tag2Filter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "人気ランキング（タグなし・キーワードなし時）",
+        arrayOf("指定なし", "全期間", "今日", "今週", "今月", "今年"),
+    ) {
+        // /most_popular/ with the site's own Date filter (?p=),
+        // confirmed in the device browser 2026-11-30 (the VM is
+        // Cloudflare-blocked). The site's "today" list showed no
+        // videos at check time; week/month/year did.
+        fun period(): String = arrayOf("", "all", "d", "w", "m", "y")[state]
+    }
 
     private class TagFilter : AnimeFilter.Select<String>(
         "タグ",

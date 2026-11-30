@@ -21,6 +21,9 @@ import okhttp3.Response
  *  - video page: /video/<id>.html
  *  - latest:     /new.html, paged /new-<page>.html
  *  - popular:    /hot.html, paged /hot-<page>.html
+ *  - recommended: /like.html, paged /like-<page>.html (the site's
+ *    推荐 listing; a distinct mix, verified 2026-11-30 — there are
+ *    no today/week/month rankings anywhere on the site)
  *  - categories: /site/<group>/<cat>.html, paged ...-<page>.html
  *    (163 categories under 8 source groups; labels are prefixed with
  *    the group number because names repeat across groups)
@@ -121,6 +124,12 @@ class Qinav : AnimeHttpSource() {
             }
             return GET(url, headers)
         }
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.value().orEmpty()
+        if (sort.isNotEmpty() && query.isBlank()) {
+            lastSearchTagPath = null
+            lastSearchQuery = null
+            return GET(pagedHtml(sort, page), headers)
+        }
         if (page > 1 && query == lastSearchQuery && lastSearchTagPath != null) {
             return GET("$baseUrl$lastSearchTagPath-$page.html", headers)
         }
@@ -139,7 +148,15 @@ class Qinav : AnimeHttpSource() {
         return parseListing(response)
     }
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(CategoryFilter())
+    override fun getFilterList(): AnimeFilterList =
+        AnimeFilterList(CategoryFilter(), SortFilter())
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "並び替え（キーワードなし時）",
+        arrayOf("指定なし", "新着", "人気", "おすすめ"),
+    ) {
+        fun value(): String = arrayOf("", "new", "hot", "like")[state]
+    }
 
     private class CategoryFilter : AnimeFilter.Select<String>(
         "カテゴリ",
