@@ -194,10 +194,31 @@ class Tokyomotion : AnimeHttpSource() {
             .distinctBy { it.first }
             // HD first, then SD, then anything else.
             .sortedBy { (QUALITY_ORDER[it.second.uppercase()] ?: 9) }
-        return sources.map { (src, label) ->
+        val videos = sources.map { (src, label) ->
             val resolved = resolveFileUrl(src, pageUrl)
             Video(resolved, label, resolved, playbackHeaders(pageUrl))
         }
+        // The site advertises an HD <source> even for videos whose
+        // HD file was never encoded: its CDN URL answers 404, and
+        // with HD sorted first the player fails before SD is ever
+        // tried. Probe each resolved URL with a 1-byte range
+        // request and drop the dead ones; if every probe fails
+        // (transient error), keep the unfiltered list.
+        val playable = videos.filter { isPlayable(it) }
+        return playable.ifEmpty { videos }
+    }
+
+    private fun isPlayable(video: Video): Boolean {
+        val url = video.videoUrl ?: return false
+        val request = Request.Builder()
+            .url(url)
+            .headers(video.headers ?: headers)
+            .header("Range", "bytes=0-0")
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
     }
 
     private fun playbackHeaders(referer: String): Headers {
