@@ -39,6 +39,20 @@ class Dailymotion : AnimeHttpSource() {
 
     private val apiBase = "https://api.dailymotion.com"
 
+    // Dailymotion's streaming endpoints refuse the app's ancient
+    // default user agent with a 403 (the same failure Pimpbunny
+    // hit behind DDoS-Guard): present a current desktop Chrome
+    // identity on every request, playback included.
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Safari/537.36",
+        )
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .set("Accept-Language", "ja,en-US;q=0.7,en;q=0.3")
+
     // ============================== Listings ==============================
 
     private fun videosRequest(page: Int, sort: String, channel: String?, search: String?): Request {
@@ -68,7 +82,9 @@ class Dailymotion : AnimeHttpSource() {
                 title = item.optString("title")
                 url = "$baseUrl/video/$id"
                 thumbnail_url = item.optString("thumbnail_720_url").ifEmpty { null }
-                author = item.optJSONObject("owner")?.optString("screenname")?.ifEmpty { null }
+                // The API returns flattened dotted keys, not a
+                // nested owner object.
+                author = item.optString("owner.screenname").ifEmpty { null }
             }
         }
         return AnimesPage(items, root.optBoolean("has_more"))
@@ -111,7 +127,7 @@ class Dailymotion : AnimeHttpSource() {
         return SAnime.create().apply {
             title = item.optString("title")
             thumbnail_url = item.optString("thumbnail_720_url").ifEmpty { null }
-            author = item.optJSONObject("owner")?.optString("screenname")?.ifEmpty { null }
+            author = item.optString("owner.screenname").ifEmpty { null }
             val genres = mutableListOf<String>()
             item.optString("channel").takeIf { it.isNotEmpty() }?.let { genres.add(it) }
             item.optJSONArray("tags")?.let { tags ->
@@ -144,7 +160,12 @@ class Dailymotion : AnimeHttpSource() {
 
     override fun videoListRequest(episode: SEpisode): Request {
         val id = episode.url.substringAfterLast("/")
-        return GET("https://www.dailymotion.com/player/metadata/video/$id", headers)
+        // The metadata endpoint is a player-internal call: send
+        // the video page as Referer, like the site's player does.
+        val requestHeaders = headers.newBuilder()
+            .set("Referer", "$baseUrl/video/$id")
+            .build()
+        return GET("https://www.dailymotion.com/player/metadata/video/$id", requestHeaders)
     }
 
     override fun videoListParse(response: Response): List<Video> {
