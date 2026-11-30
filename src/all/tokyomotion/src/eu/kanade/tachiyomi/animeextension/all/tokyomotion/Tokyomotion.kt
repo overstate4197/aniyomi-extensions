@@ -55,13 +55,15 @@ class Tokyomotion : AnimeHttpSource() {
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         if (query.isNotBlank()) {
-            val url = "$baseUrl/search".toHttpUrl().newBuilder()
-                .addQueryParameter("search_query", query.trim())
-                .addQueryParameter("search_type", "videos")
-                .addQueryParameter("type", "public")
-                .addQueryParameter("page", page.toString())
-                .build()
-            return GET(url.toString(), headers)
+            return GET(searchUrl(query.trim(), page), headers)
+        }
+        // The site's tags are plain search terms (its /tags cloud
+        // links straight to /search), so a selected tag runs as a
+        // keyword search and wins over the category/sort browse.
+        val tag = filters.filterIsInstance<TagFilter>().firstOrNull()
+            ?.tag()?.takeIf { it.isNotBlank() }
+        if (tag != null) {
+            return GET(searchUrl(tag, page), headers)
         }
         val category = filters.filterIsInstance<CategoryFilter>().firstOrNull()
             ?.slug()?.takeIf { it.isNotBlank() }
@@ -69,6 +71,15 @@ class Tokyomotion : AnimeHttpSource() {
             ?.sortBy()?.takeIf { it.isNotBlank() }
         return GET(browseUrl(category, sort, page), headers)
     }
+
+    private fun searchUrl(query: String, page: Int): String =
+        "$baseUrl/search".toHttpUrl().newBuilder()
+            .addQueryParameter("search_query", query)
+            .addQueryParameter("search_type", "videos")
+            .addQueryParameter("type", "public")
+            .addQueryParameter("page", page.toString())
+            .build()
+            .toString()
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
 
@@ -206,6 +217,7 @@ class Tokyomotion : AnimeHttpSource() {
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         CategoryFilter(),
+        TagFilter(),
         SortFilter(),
     )
 
@@ -223,6 +235,16 @@ class Tokyomotion : AnimeHttpSource() {
         fun sortBy(): String = SORTS[state].second
     }
 
+    /** The site's popular tags (its /tags cloud, deduplicated).
+     *  Index 0 is the empty "no tag" entry; labels double as the
+     *  search terms because tag browsing is a keyword search. */
+    private class TagFilter : AnimeFilter.Select<String>(
+        "タグ",
+        TAGS.map { it.ifBlank { "なし" } }.toTypedArray(),
+    ) {
+        fun tag(): String = TAGS[state]
+    }
+
     companion object {
         private val CATEGORIES = listOf(
             "なし" to "",
@@ -235,6 +257,196 @@ class Tokyomotion : AnimeHttpSource() {
             "Pissing" to "pissing",
             "Voyeur" to "voyeur",
             "Webcam" to "webcam",
+        )
+        private val TAGS = listOf(
+            "",
+            "1",
+            "AV",
+            "Amateur",
+            "Anime",
+            "BBW",
+            "Bigtits",
+            "Black",
+            "COs",
+            "Cam",
+            "Cam4free",
+            "Candid",
+            "Cock",
+            "Cowgirl",
+            "Cumshot",
+            "Dickflash",
+            "Encoxada",
+            "FC2",
+            "Fetish",
+            "For",
+            "Fucking",
+            "German",
+            "Girl",
+            "Hairy",
+            "Handjob",
+            "JAV",
+            "JD",
+            "Japan",
+            "Japanese",
+            "LIVE",
+            "LTX",
+            "Latina",
+            "Lc",
+            "Made",
+            "Massage",
+            "My",
+            "NTR",
+            "New",
+            "Osaka",
+            "POV",
+            "PVT",
+            "Solo",
+            "Street",
+            "TOY",
+            "Teen",
+            "Young",
+            "a",
+            "anal",
+            "asian",
+            "ass",
+            "babe",
+            "bdsm",
+            "big",
+            "blonde",
+            "blowjob",
+            "boobs",
+            "brunette",
+            "bus",
+            "cams",
+            "cosplay",
+            "couple",
+            "creampie",
+            "cum",
+            "cute",
+            "danish",
+            "dildo",
+            "doggystyle",
+            "ebony",
+            "exposed",
+            "fantia",
+            "female",
+            "fingering",
+            "fuck",
+            "girls",
+            "granny",
+            "hardcore",
+            "home",
+            "homemade",
+            "hot",
+            "huge",
+            "in",
+            "interracial",
+            "jk",
+            "korean",
+            "lesbian",
+            "livechat",
+            "masturbate",
+            "masturbating",
+            "masturbation",
+            "mature",
+            "milf",
+            "mixed",
+            "mobiles",
+            "mom",
+            "myfans",
+            "naughty",
+            "orgasm",
+            "outdoor",
+            "paizuri",
+            "piss",
+            "pussy",
+            "reality",
+            "rough",
+            "sex",
+            "sexy",
+            "shemale",
+            "stockings",
+            "sucking",
+            "tabo07",
+            "tcamme",
+            "tcams",
+            "tcamsme",
+            "tiktok",
+            "tits",
+            "to",
+            "trans",
+            "transwoman",
+            "voyeur",
+            "vtuber",
+            "webcam",
+            "wife",
+            "wrestling",
+            "xfans",
+            "xxx",
+            "いたずら",
+            "おしっこ",
+            "おっぱい",
+            "お市尻",
+            "みーたん",
+            "アナル",
+            "エステ",
+            "オナニー",
+            "カップル",
+            "セックス",
+            "ディルド",
+            "ハメ撮り",
+            "バック",
+            "パイパン",
+            "パンツ",
+            "フェチ",
+            "フェラ",
+            "フェラチオ",
+            "マッサージ",
+            "モザイク破壊",
+            "モーションアニメ",
+            "ライブチャット",
+            "レズ",
+            "中出し",
+            "乳首",
+            "個人撮影",
+            "個撮",
+            "剛毛",
+            "口内射精",
+            "変態",
+            "妊婦",
+            "射精",
+            "巨乳",
+            "手コキ",
+            "手マン",
+            "日本",
+            "日本人",
+            "有料",
+            "有料ライブ",
+            "未処理",
+            "本垢を探せ",
+            "母乳",
+            "毛深い",
+            "流出",
+            "潮吹き",
+            "無",
+            "無修正",
+            "熟女",
+            "爆乳",
+            "生ハメ",
+            "痴かん",
+            "種付け",
+            "素人",
+            "美乳",
+            "美女",
+            "自慰",
+            "超乳",
+            "足",
+            "陰毛",
+            "隠し撮り",
+            "電車",
+            "露出",
+            "顔出し",
+            "顔射",
         )
         private val SORTS = listOf(
             "サイト既定" to "",
