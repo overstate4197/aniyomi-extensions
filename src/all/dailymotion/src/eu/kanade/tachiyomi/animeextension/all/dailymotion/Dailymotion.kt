@@ -174,6 +174,45 @@ class Dailymotion : AnimeHttpSource() {
         val pageUrl = "$baseUrl/video/" + response.request.url.toString().substringAfterLast("/")
         val playbackHeaders = playbackHeaders(response, pageUrl)
 
+        // DMDBG: TEMP diagnostic — find which hop refuses the app.
+        run {
+            val id = pageUrl.substringAfterLast("/")
+            val autoUrl = qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
+            fun probe(url: String, headers: Headers): Int = runCatching {
+                client.newCall(Request.Builder().url(url).headers(headers).get().build())
+                    .execute().use { it.code }
+            }.getOrDefault(-1)
+            val m1 = if (autoUrl.isNotEmpty()) probe(autoUrl, playbackHeaders) else -9
+            // Seed cookies by loading the video page, then take a
+            // fresh metadata token and probe its manifest again.
+            var pageCode = -9
+            var m2 = -9
+            runCatching {
+                client.newCall(Request.Builder().url(pageUrl).headers(headers).get().build())
+                    .execute().use { pageCode = it.code }
+                val metaReq = Request.Builder()
+                    .url("https://www.dailymotion.com/player/metadata/video/$id")
+                    .headers(headers.newBuilder().set("Referer", pageUrl).build())
+                    .get().build()
+                val freshAuto = client.newCall(metaReq).execute().use { resp ->
+                    JSONObject(resp.body.string()).optJSONObject("qualities")
+                        ?.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
+                }
+                if (freshAuto.isNotEmpty()) {
+                    val jarCookies = client.cookieJar.loadForRequest(response.request.url)
+                    val h2 = headers.newBuilder().set("Referer", pageUrl).apply {
+                        if (jarCookies.isNotEmpty()) {
+                            set("Cookie", jarCookies.joinToString("; ") { "${it.name}=${it.value}" })
+                        }
+                    }.build()
+                    m2 = probe(freshAuto, h2)
+                }
+            }
+            val cookieNames = client.cookieJar.loadForRequest(response.request.url)
+                .joinToString(",") { it.name }
+            throw RuntimeException("DMDBG m1=$m1 page=$pageCode m2=$m2 cookies=$cookieNames")
+        }
+
         val videos = mutableListOf<Video>()
         // The adaptive HLS master first: it is what the site's own
         // player plays by default.
