@@ -1,0 +1,240 @@
+package eu.kanade.tachiyomi.animeextension.all.dailymotion
+
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.network.GET
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+
+/**
+ * Dailymotion (www.dailymotion.com).
+ *
+ * Listings, search and details come from the keyless public API
+ * (api.dailymotion.com). Playback comes from the player metadata
+ * endpoint (www.dailymotion.com/player/metadata/video/<id>): its
+ * "qualities" map carries an adaptive HLS master under "auto"
+ * (what the site's own player plays) and, on some videos, direct
+ * MP4 renditions under numeric keys. The manifest URL is signed
+ * and refused the build sandbox's egress (403), but plays from a
+ * normal residential connection — verified in a real browser on
+ * the user's device before this source was written.
+ */
+class Dailymotion : AnimeHttpSource() {
+
+    override val name = "Dailymotion"
+
+    override val baseUrl = "https://www.dailymotion.com"
+
+    override val lang = "all"
+
+    override val supportsLatest = true
+
+    private val apiBase = "https://api.dailymotion.com"
+
+    // ============================== Listings ==============================
+
+    private fun videosRequest(page: Int, sort: String, channel: String?, search: String?): Request {
+        val builder = "$apiBase/videos".toHttpUrl().newBuilder()
+            .addQueryParameter("fields", "id,title,thumbnail_720_url,owner.screenname")
+            .addQueryParameter("limit", "30")
+            .addQueryParameter("page", page.toString())
+        if (search != null) {
+            builder.addQueryParameter("search", search)
+        } else {
+            builder.addQueryParameter("sort", sort)
+        }
+        if (!channel.isNullOrEmpty()) {
+            builder.addQueryParameter("channel", channel)
+        }
+        return GET(builder.build().toString(), headers)
+    }
+
+    private fun parseVideoList(response: Response): AnimesPage {
+        val root = JSONObject(response.body.string())
+        val list = root.optJSONArray("list") ?: return AnimesPage(emptyList(), false)
+        val items = (0 until list.length()).mapNotNull { i ->
+            val item = list.optJSONObject(i) ?: return@mapNotNull null
+            val id = item.optString("id")
+            if (id.isEmpty()) return@mapNotNull null
+            SAnime.create().apply {
+                title = item.optString("title")
+                url = "$baseUrl/video/$id"
+                thumbnail_url = item.optString("thumbnail_720_url").ifEmpty { null }
+                author = item.optJSONObject("owner")?.optString("screenname")?.ifEmpty { null }
+            }
+        }
+        return AnimesPage(items, root.optBoolean("has_more"))
+    }
+
+    override fun popularAnimeRequest(page: Int): Request =
+        videosRequest(page, "trending", null, null)
+
+    override fun popularAnimeParse(response: Response): AnimesPage = parseVideoList(response)
+
+    override fun latestUpdatesRequest(page: Int): Request =
+        videosRequest(page, "recent", null, null)
+
+    override fun latestUpdatesParse(response: Response): AnimesPage = parseVideoList(response)
+
+    // ============================== Search ==============================
+
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val channel = filters.filterIsInstance<ChannelFilter>().firstOrNull()?.slug()
+        val sort = filters.filterIsInstance<SortFilter>().firstOrNull()?.slug() ?: "recent"
+        return if (query.isNotBlank()) {
+            videosRequest(page, sort, channel, query)
+        } else {
+            videosRequest(page, sort, channel, null)
+        }
+    }
+
+    override fun searchAnimeParse(response: Response): AnimesPage = parseVideoList(response)
+
+    // ============================== Details ==============================
+
+    override fun animeDetailsRequest(anime: SAnime): Request {
+        val id = anime.url.substringAfterLast("/")
+        val fields = "title,description,thumbnail_720_url,owner.screenname,channel,tags"
+        return GET("$apiBase/video/$id?fields=$fields", headers)
+    }
+
+    override fun animeDetailsParse(response: Response): SAnime {
+        val item = JSONObject(response.body.string())
+        return SAnime.create().apply {
+            title = item.optString("title")
+            thumbnail_url = item.optString("thumbnail_720_url").ifEmpty { null }
+            author = item.optJSONObject("owner")?.optString("screenname")?.ifEmpty { null }
+            val genres = mutableListOf<String>()
+            item.optString("channel").takeIf { it.isNotEmpty() }?.let { genres.add(it) }
+            item.optJSONArray("tags")?.let { tags ->
+                for (i in 0 until tags.length()) {
+                    tags.optString(i).takeIf { it.isNotEmpty() }?.let { genres.add(it) }
+                }
+            }
+            genre = genres.distinct().joinToString(", ").ifEmpty { null }
+            description = item.optString("description").ifEmpty { null }
+            status = SAnime.COMPLETED
+        }
+    }
+
+    // ============================== Episodes ==============================
+
+    override fun episodeListRequest(anime: SAnime): Request = GET(anime.url, headers)
+
+    override fun episodeListParse(response: Response): List<SEpisode> {
+        val pageUrl = response.request.url.toString()
+        return listOf(
+            SEpisode.create().apply {
+                url = pageUrl
+                name = "Video"
+                episode_number = 1f
+            },
+        )
+    }
+
+    // ============================== Playback ==============================
+
+    override fun videoListRequest(episode: SEpisode): Request {
+        val id = episode.url.substringAfterLast("/")
+        return GET("https://www.dailymotion.com/player/metadata/video/$id", headers)
+    }
+
+    override fun videoListParse(response: Response): List<Video> {
+        val root = JSONObject(response.body.string())
+        val qualities = root.optJSONObject("qualities") ?: return emptyList()
+        val pageUrl = "$baseUrl/video/" + response.request.url.toString().substringAfterLast("/")
+        val playbackHeaders = playbackHeaders(response, pageUrl)
+
+        val videos = mutableListOf<Video>()
+        // The adaptive HLS master first: it is what the site's own
+        // player plays by default.
+        qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url")
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { videos.add(Video(it, "Auto", it, playbackHeaders)) }
+        // Direct MP4 renditions, best first, when the video has any.
+        val names = qualities.names()
+        if (names != null) {
+            val numericKeys = (0 until names.length())
+                .map { names.getString(it) }
+                .filter { it != "auto" }
+                .sortedByDescending { it.toIntOrNull() ?: 0 }
+            for (key in numericKeys) {
+                val renditions = qualities.optJSONArray(key) ?: continue
+                for (i in 0 until renditions.length()) {
+                    val url = renditions.optJSONObject(i)?.optString("url").orEmpty()
+                    if (url.isNotEmpty()) {
+                        videos.add(Video(url, "${key}p", url, playbackHeaders))
+                    }
+                }
+            }
+        }
+        return videos
+    }
+
+    private fun playbackHeaders(response: Response, pageUrl: String): Headers {
+        val builder = headers.newBuilder().set("Referer", pageUrl)
+        val cookies = client.cookieJar.loadForRequest(response.request.url)
+        if (cookies.isNotEmpty()) {
+            builder.set("Cookie", cookies.joinToString("; ") { "${it.name}=${it.value}" })
+        }
+        return builder.build()
+    }
+
+    // ============================== Filters ==============================
+
+    private class ChannelFilter :
+        AnimeFilter.Select<String>("チャンネル", CHANNELS.map { it.first }.toTypedArray()) {
+        fun slug(): String? = CHANNELS[state].second
+
+        companion object {
+            private val CHANNELS: List<Pair<String, String?>> = listOf(
+                "すべて" to null,
+                "Animals" to "animals",
+                "Cars" to "auto",
+                "Celeb" to "people",
+                "Comedy & Entertainment" to "fun",
+                "Creative" to "creation",
+                "Education" to "school",
+                "Gaming" to "videogames",
+                "Kids" to "kids",
+                "Lifestyle & How-to" to "lifestyle",
+                "Movies" to "shortfilms",
+                "Music" to "music",
+                "News" to "news",
+                "Sports" to "sport",
+                "Tech" to "tech",
+                "Travel" to "travel",
+                "TV" to "tv",
+                "Webcam" to "webcam",
+            )
+        }
+    }
+
+    private class SortFilter :
+        AnimeFilter.Select<String>("並び替え", SORTS.map { it.first }.toTypedArray()) {
+        fun slug(): String = SORTS[state].second
+
+        companion object {
+            private val SORTS: List<Pair<String, String>> = listOf(
+                "新着" to "recent",
+                "トレンド" to "trending",
+                "人気・全期間" to "visited",
+                "人気・今週" to "visited-week",
+                "人気・今月" to "visited-month",
+            )
+        }
+    }
+
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        ChannelFilter(),
+        SortFilter(),
+    )
+}
