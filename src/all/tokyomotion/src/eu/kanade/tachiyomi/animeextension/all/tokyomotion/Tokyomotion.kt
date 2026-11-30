@@ -148,6 +148,16 @@ class Tokyomotion : AnimeHttpSource() {
                 author = uploader.text().trim()
                     .ifBlank { uploader.attr("abs:href").substringAfter("/user/").trimEnd('/') }
             }
+            // The page carries the video's tags as og:video:tag
+            // meta tags (the site's own tag row under the player
+            // links each one to a search). As genre entries they
+            // become tappable chips in the app that run the same
+            // search. Tagless videos emit empty entries only.
+            val tags = document.select("meta[property=video:tag]")
+                .map { it.attr("content").trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+            if (tags.isNotEmpty()) genre = tags.joinToString(", ")
         }
     }
 
