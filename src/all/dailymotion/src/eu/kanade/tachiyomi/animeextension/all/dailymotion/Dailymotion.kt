@@ -174,43 +174,57 @@ class Dailymotion : AnimeHttpSource() {
         val pageUrl = "$baseUrl/video/" + response.request.url.toString().substringAfterLast("/")
         val playbackHeaders = playbackHeaders(response, pageUrl)
 
-        // DMDBG: TEMP diagnostic — find which hop refuses the app.
+        // DMDBG2: TEMP diagnostic — the master manifest answers
+        // 200 through this client, so walk the whole HLS chain
+        // (variant playlist, first segment) and vary the headers
+        // to find what the player-side fetch trips on.
         run {
-            val id = pageUrl.substringAfterLast("/")
             val autoUrl = qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
-            fun probe(url: String, headers: Headers): Int = runCatching {
-                client.newCall(Request.Builder().url(url).headers(headers).get().build())
-                    .execute().use { it.code }
-            }.getOrDefault(-1)
-            val m1 = if (autoUrl.isNotEmpty()) probe(autoUrl, playbackHeaders) else -9
-            // Seed cookies by loading the video page, then take a
-            // fresh metadata token and probe its manifest again.
-            var pageCode = -9
-            var m2 = -9
-            runCatching {
-                client.newCall(Request.Builder().url(pageUrl).headers(headers).get().build())
-                    .execute().use { pageCode = it.code }
-                val metaReq = Request.Builder()
-                    .url("https://www.dailymotion.com/player/metadata/video/$id")
-                    .headers(headers.newBuilder().set("Referer", pageUrl).build())
-                    .get().build()
-                val freshAuto = client.newCall(metaReq).execute().use { resp ->
-                    JSONObject(resp.body.string()).optJSONObject("qualities")
-                        ?.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
+            fun fetch(url: String, headers: Headers?): Pair<Int, String> = runCatching {
+                val builder = Request.Builder().url(url).get()
+                if (headers != null) builder.headers(headers)
+                client.newCall(builder.build()).execute().use { resp ->
+                    resp.code to resp.body.string()
                 }
-                if (freshAuto.isNotEmpty()) {
-                    val jarCookies = client.cookieJar.loadForRequest(response.request.url)
-                    val h2 = headers.newBuilder().set("Referer", pageUrl).apply {
-                        if (jarCookies.isNotEmpty()) {
-                            set("Cookie", jarCookies.joinToString("; ") { "${it.name}=${it.value}" })
-                        }
-                    }.build()
-                    m2 = probe(freshAuto, h2)
-                }
+            }.getOrDefault(-1 to "")
+
+            val (masterCode, masterBody) = fetch(autoUrl, playbackHeaders)
+            val (bareCode, _) = fetch(autoUrl, null)
+            val variantUrl = masterBody.lineSequence()
+                .firstOrNull { it.startsWith("http") }
+                ?.trim().orEmpty()
+            val (variantCode, variantBody) = if (variantUrl.isNotEmpty()) {
+                fetch(variantUrl, playbackHeaders)
+            } else {
+                -9 to ""
             }
-            val cookieNames = client.cookieJar.loadForRequest(response.request.url)
-                .joinToString(",") { it.name }
-            throw RuntimeException("DMDBG m1=$m1 page=$pageCode m2=$m2 cookies=$cookieNames")
+            val segmentUrl = variantBody.lineSequence()
+                .firstOrNull { it.startsWith("http") }
+                ?.trim().orEmpty()
+            fun hostOf(u: String): String = runCatching {
+                u.substringAfter("://").substringBefore("/")
+            }.getOrDefault("?")
+            val noCookieHeaders = playbackHeaders.newBuilder().removeAll("Cookie").build()
+            val (segFull, _) = if (segmentUrl.isNotEmpty()) {
+                fetch(segmentUrl, playbackHeaders)
+            } else {
+                -9 to ""
+            }
+            val (segNoCookie, _) = if (segmentUrl.isNotEmpty()) {
+                fetch(segmentUrl, noCookieHeaders)
+            } else {
+                -9 to ""
+            }
+            val (segBare, _) = if (segmentUrl.isNotEmpty()) {
+                fetch(segmentUrl, null)
+            } else {
+                -9 to ""
+            }
+            throw RuntimeException(
+                "DMDBG2 master=$masterCode bare=$bareCode " +
+                    "variant=$variantCode@${hostOf(variantUrl)} " +
+                    "seg=$segFull/$segNoCookie/$segBare@${hostOf(segmentUrl)}",
+            )
         }
 
         val videos = mutableListOf<Video>()
