@@ -197,6 +197,53 @@ open class Porn78 : AnimeHttpSource() {
         }
     }
 
+    /**
+     * Radix-aware Dean Edwards unpacker for the mixdrop player page.
+     *
+     * The shared [Unpacker] always decodes tokens as radix 62, but
+     * mixdrop packs with a much smaller radix (10 in every sampled
+     * page), which scrambles every dictionary index >= 10 and hides
+     * MDCore.wurl — that was the v14.1 "No available videos" bug,
+     * confirmed against a real page (radix 10, 29 words: radix-aware
+     * decoding yields the wurl, radix-62 yields nothing). This reads
+     * the radix and dictionary from the packed call itself and only
+     * rewrites tokens whose digits are all valid in that radix.
+     */
+    private fun unpackPacked(html: String): String {
+        val out = StringBuilder()
+        for (match in PACKED_REGEX.findAll(html)) {
+            val payload = match.groupValues[1].replace("\\'", "'")
+            val radix = match.groupValues[2].toIntOrNull() ?: continue
+            if (radix < 2) continue
+            val words = match.groupValues[4].replace("\\'", "'").split('|')
+            out.append(
+                TOKEN_REGEX.replace(payload) { m ->
+                    var index = 0
+                    var valid = true
+                    for (ch in m.value) {
+                        val digit = when (ch) {
+                            in '0'..'9' -> ch - '0'
+                            in 'a'..'z' -> ch - 'a' + 10
+                            in 'A'..'Z' -> ch - 'A' + 36
+                            else -> -1
+                        }
+                        if (digit < 0 || digit >= radix) {
+                            valid = false
+                            break
+                        }
+                        index = index * radix + digit
+                    }
+                    if (valid && index < words.size && words[index].isNotEmpty()) {
+                        words[index]
+                    } else {
+                        m.value
+                    }
+                },
+            )
+        }
+        return out.toString()
+    }
+
     // ============================== Videos ==============================
 
     override fun videoListRequest(episode: SEpisode): Request =
@@ -223,8 +270,9 @@ open class Porn78 : AnimeHttpSource() {
         }.getOrNull() ?: return emptyList()
         val embedPageUrl = embedResponse.request.url.toString()
         val embedHtml = embedResponse.use { it.body.string() }
-        val unpacked = runCatching { Unpacker.unpack(embedHtml) }.getOrDefault(embedHtml)
-        val wurl = WURL_REGEX.find(unpacked)?.groupValues?.get(1)
+        val wurl = WURL_REGEX.find(unpackPacked(embedHtml))?.groupValues?.get(1)
+            ?: runCatching { Unpacker.unpack(embedHtml) }
+                .getOrNull()?.let { WURL_REGEX.find(it)?.groupValues?.get(1) }
             ?: WURL_REGEX.find(embedHtml)?.groupValues?.get(1)
             ?: return emptyList()
         val stream = if (wurl.startsWith("//")) "https:$wurl" else wurl
@@ -240,6 +288,11 @@ open class Porn78 : AnimeHttpSource() {
         private val GENRE_REGEX = Regex("""(?:类型|類型)\s*[:：]\s*([^\n]+)""")
         private val IFRAME_REGEX = Regex("""<iframe[^>]+src="(https?://[^"]*(?:mixdrop|mxdrop)[^"]*)"""")
         private val WURL_REGEX = Regex("""MDCore\.wurl\s*=\s*"(//[^"]+?\.mp4[^"]*)"""")
+        private val PACKED_REGEX = Regex(
+            """\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\),0,\{\}\)\)""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+        private val TOKEN_REGEX = Regex("""\w+""")
 
         // Content types from the site navigation (verified 2026-11-30).
         val TYPES = listOf(
