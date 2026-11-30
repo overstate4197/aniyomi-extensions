@@ -55,6 +55,26 @@ class Pimpbunny : AnimeHttpSource() {
         client.newBuilder().followRedirects(false).build()
     }
 
+    // On-device 2026-11-30: the site's DDoS-Guard serves the real
+    // site to browsers (the app's WebView included) but answers the
+    // source's requests with HTTP 403, and a WebView pass does not
+    // rescue them. The app's default UA is an ancient Chrome, which
+    // the check may be scoring down; present a current desktop
+    // Chrome identity instead.
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Safari/537.36",
+        )
+        .set(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9," +
+                "image/avif,image/webp,image/apng,*/*;q=0.8",
+        )
+        .set("Accept-Language", "ja,en-US;q=0.7,en;q=0.3")
+
     // ============================== Listing ==============================
 
     override fun popularAnimeRequest(page: Int): Request =
