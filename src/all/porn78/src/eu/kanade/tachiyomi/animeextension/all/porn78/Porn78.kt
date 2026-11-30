@@ -179,6 +179,12 @@ open class Porn78 : AnimeHttpSource() {
         }
     }
 
+    // TEMP DEBUG (v14.3): last API call diagnostics, surfaced via the
+    // exception thrown from videoListParse so the user can screenshot
+    // exactly where the chain breaks on-device. Remove with the fix.
+    @Volatile
+    private var dbgApi: String = "api not called"
+
     private fun fetchOnlineLinks(videoId: String): List<Pair<String, String>> {
         val ajaxHeaders = headers.newBuilder()
             .set("X-Requested-With", "XMLHttpRequest")
@@ -186,8 +192,16 @@ open class Porn78 : AnimeHttpSource() {
         val body = FormBody.Builder().add("videoId", videoId).build()
         val json = runCatching {
             client.newCall(POST("$baseUrl/en/Video/GetLookOnlineAllLinks", ajaxHeaders, body))
-                .execute().use { it.body.string() }
-        }.getOrNull() ?: return emptyList()
+                .execute().use { resp ->
+                    val text = resp.body.string()
+                    dbgApi = "api code=${resp.code} len=${text.length} " +
+                        "body=${text.take(160).replace(Regex("\\s+"), " ")}"
+                    text
+                }
+        }.getOrElse { e ->
+            dbgApi = "api EXC ${e.javaClass.simpleName}: ${e.message}"
+            return emptyList()
+        }
         val array = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
         return (0 until array.length()).mapNotNull { i ->
             val item = array.optJSONObject(i) ?: return@mapNotNull null
@@ -258,23 +272,42 @@ open class Porn78 : AnimeHttpSource() {
         var embedUrl = IFRAME_REGEX.find(html)?.groupValues?.get(1)
         if (embedUrl == null) {
             val videoId = VIDEO_ID_INPUT_REGEX.find(html)?.groupValues?.get(1)
-                ?: return emptyList()
-            val first = fetchOnlineLinks(videoId).firstOrNull() ?: return emptyList()
+                ?: throw RuntimeException(
+                    "P78DBG stage=noid htmlLen=${html.length} " +
+                        "hasVideoIdText=${html.contains("videoId")} url=${response.request.url}",
+                )
+            val first = fetchOnlineLinks(videoId).firstOrNull()
+                ?: throw RuntimeException("P78DBG stage=api videoId=$videoId $dbgApi")
             html = runCatching {
-                client.newCall(GET(first.second, headers)).execute().use { it.body.string() }
-            }.getOrNull() ?: return emptyList()
-            embedUrl = IFRAME_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
+                client.newCall(GET(first.second, headers)).execute().use { resp ->
+                    val text = resp.body.string()
+                    dbgApi = "wrapper code=${resp.code} len=${text.length}"
+                    text
+                }
+            }.getOrElse { e ->
+                throw RuntimeException("P78DBG stage=wrapper EXC ${e.javaClass.simpleName}: ${e.message}")
+            }
+            embedUrl = IFRAME_REGEX.find(html)?.groupValues?.get(1)
+                ?: throw RuntimeException(
+                    "P78DBG stage=iframe $dbgApi hasMixdrop=${html.contains("mixdrop")}",
+                )
         }
         val embedResponse = runCatching {
             client.newCall(GET(embedUrl, headers)).execute()
-        }.getOrNull() ?: return emptyList()
+        }.getOrElse { e ->
+            throw RuntimeException("P78DBG stage=embed EXC ${e.javaClass.simpleName}: ${e.message}")
+        }
         val embedPageUrl = embedResponse.request.url.toString()
         val embedHtml = embedResponse.use { it.body.string() }
-        val wurl = WURL_REGEX.find(unpackPacked(embedHtml))?.groupValues?.get(1)
+        val unpacked = unpackPacked(embedHtml)
+        val wurl = WURL_REGEX.find(unpacked)?.groupValues?.get(1)
             ?: runCatching { Unpacker.unpack(embedHtml) }
                 .getOrNull()?.let { WURL_REGEX.find(it)?.groupValues?.get(1) }
             ?: WURL_REGEX.find(embedHtml)?.groupValues?.get(1)
-            ?: return emptyList()
+            ?: throw RuntimeException(
+                "P78DBG stage=wurl embedCode=${embedResponse.code} embedLen=${embedHtml.length} " +
+                    "finalUrl=$embedPageUrl hasMDCore=${embedHtml.contains("MDCore")} unpackedLen=${unpacked.length}",
+            )
         val stream = if (wurl.startsWith("//")) "https:$wurl" else wurl
         val videoHeaders = headers.newBuilder()
             .set("Referer", embedPageUrl)

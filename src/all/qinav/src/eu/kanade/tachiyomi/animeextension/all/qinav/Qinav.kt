@@ -24,6 +24,11 @@ import okhttp3.Response
  *  - categories: /site/<group>/<cat>.html, paged ...-<page>.html
  *    (163 categories under 8 source groups; labels are prefixed with
  *    the group number because names repeat across groups)
+ *    NOTE (2026-11-30): stations 2, 3, 4 and 5 serve empty category
+ *    shells on the site itself (verified from the VM and from the
+ *    user's own device browser — nav only, zero videos), so v14.2
+ *    drops G2–G5 from the filter and keeps G1/G6/G7/G8 (96 entries).
+ *    Station 7 serves 40 per page and does not paginate.
  *  - listing cards: div.list_box a[href^=/video/], title in li.title,
  *    thumbnail in img.lazy's `img` attribute (src is a placeholder),
  *    52 entries per page.
@@ -81,7 +86,17 @@ class Qinav : AnimeHttpSource() {
                     ?.takeIf { it.startsWith("http") }
             }
         }
-        return AnimesPage(anime, anime.size >= 52)
+        // Next-page detection: the templates link to the next page as
+        // "<base>-<page+1>.html" (verified on /new, /hot, /site/1/…,
+        // /site/8/…). A bare count rule misfires: station 7 serves 40
+        // per page and does not paginate at all (its -2 and /2 URLs
+        // return page 1's exact video set), while full pages hold 52.
+        val noExt = response.request.url.encodedPath.removeSuffix(".html")
+        val curPage = PAGE_SUFFIX_REGEX.find(noExt)?.groupValues?.get(1)?.toInt() ?: 1
+        val basePath = noExt.replace(PAGE_SUFFIX_REGEX, "")
+        val hasNext = anime.isNotEmpty() &&
+            document.selectFirst("a[href$=\"$basePath-${curPage + 1}.html\"]") != null
+        return AnimesPage(anime, hasNext)
     }
 
     // ============================== Search ==============================
@@ -186,6 +201,7 @@ class Qinav : AnimeHttpSource() {
 
     companion object {
         private val VIDEO_PATH_REGEX = Regex("""/video/\d+\.html""")
+        private val PAGE_SUFFIX_REGEX = Regex("""-(\d+)$""")
         private val VIDEO_ID_REGEX = Regex("""/video/(\d+)\.html""")
         private val EMBED_REGEX = Regex("""<iframe[^>]+src="([^"]*/embed/[^"]+)"""")
         private val STREAM_REGEX = Regex("""const\s+url\s*=\s*'(https?://[^']+\.m3u8[^']*)'""")
@@ -211,73 +227,6 @@ class Qinav : AnimeHttpSource() {
             "G1 SM重味" to "1/40",
             "G1 日韩无码" to "1/1",
             "G1 伦理影片" to "1/22",
-            "G2 日韩无码" to "2/3",
-            "G2 AV明星" to "2/4",
-            "G2 童颜巨乳" to "2/34",
-            "G2 国产自拍" to "2/1",
-            "G2 强奸乱伦" to "2/26",
-            "G2 欧美极品" to "2/2",
-            "G2 高潮喷吹" to "2/35",
-            "G2 重咸口味" to "2/24",
-            "G2 动漫精品" to "2/21",
-            "G2 极骚萝莉" to "2/22",
-            "G2 中文字幕" to "2/20",
-            "G2 绝美少女" to "2/37",
-            "G2 激情口交" to "2/36",
-            "G3 少妇人妻" to "3/74",
-            "G3 网曝黑料" to "3/52",
-            "G3 国产视频" to "3/47",
-            "G3 国产传媒" to "3/48",
-            "G3 明星爆料" to "3/67",
-            "G3 日本无码" to "3/71",
-            "G3 制服诱惑" to "3/63",
-            "G3 精品短视频" to "3/82",
-            "G3 国产探花" to "3/49",
-            "G3 日本有码" to "3/53",
-            "G3 偷拍自拍" to "3/61",
-            "G3 欧美精品" to "3/64",
-            "G3 角色扮演" to "3/75",
-            "G3 校园春色" to "3/56",
-            "G3 主播大秀" to "3/54",
-            "G3 三级伦理" to "3/68",
-            "G3 男同性恋" to "3/80",
-            "G3 野战户外" to "3/51",
-            "G3 成人动漫" to "3/70",
-            "G3 中文字幕" to "3/78",
-            "G3 SM虐待" to "3/57",
-            "G3 反差系列" to "3/81",
-            "G3 重口猎奇" to "3/72",
-            "G3 AV女优" to "3/66",
-            "G3 巨乳系列" to "3/59",
-            "G3 女同性恋" to "3/76",
-            "G3 AV解说" to "3/69",
-            "G3 黑人专区" to "3/77",
-            "G3 VR视频" to "3/73",
-            "G3 强奸乱伦" to "3/62",
-            "G3 极品学生" to "3/50",
-            "G4 亚洲有码" to "4/2",
-            "G4 国产自拍" to "4/24",
-            "G4 美女主播" to "4/20",
-            "G4 AV解说" to "4/49",
-            "G4 亚洲无码" to "4/1",
-            "G4 欧美情色" to "4/3",
-            "G4 动漫卡通" to "4/5",
-            "G5 国产主播" to "5/2",
-            "G5 中文字幕" to "5/9",
-            "G5 欧美性爱" to "5/5",
-            "G5 无码专区" to "5/4",
-            "G5 亚洲情色" to "5/1",
-            "G5 卡通动画" to "5/12",
-            "G5 少女萝莉" to "5/14",
-            "G5 国产自拍" to "5/3",
-            "G5 重口色情" to "5/15",
-            "G5 制服诱惑" to "5/10",
-            "G5 强奸乱伦" to "5/7",
-            "G5 视频伦理" to "5/13",
-            "G5 巨乳美乳" to "5/8",
-            "G5 福利姬" to "5/33",
-            "G5 女同性恋" to "5/11",
-            "G5 熟女人妻" to "5/6",
             "G6 国产情色" to "6/1",
             "G6 中文字幕" to "6/20",
             "G6 欧美情色" to "6/23",
