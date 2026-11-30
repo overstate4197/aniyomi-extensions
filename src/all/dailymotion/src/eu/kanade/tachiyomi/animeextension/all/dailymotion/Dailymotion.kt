@@ -174,68 +174,24 @@ class Dailymotion : AnimeHttpSource() {
         val pageUrl = "$baseUrl/video/" + response.request.url.toString().substringAfterLast("/")
         val playbackHeaders = playbackHeaders(response, pageUrl)
 
-        // DMDBG3: TEMP diagnostic — master and variant answer
-        // 200 through this client even bare; the segment lines in
-        // the variant are relative, so resolve the first one
-        // against the variant URL and probe it, and show its form.
-        run {
-            val autoUrl = qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
-            fun fetch(url: String, headers: Headers?): Pair<Int, String> = runCatching {
-                val builder = Request.Builder().url(url).get()
-                if (headers != null) builder.headers(headers)
-                client.newCall(builder.build()).execute().use { resp ->
-                    resp.code to resp.body.string()
-                }
-            }.getOrDefault(-1 to "")
-
-            val (masterCode, masterBody) = fetch(autoUrl, playbackHeaders)
-            val variantUrl = masterBody.lineSequence()
-                .firstOrNull { it.startsWith("http") }
-                ?.trim().orEmpty()
-            val (variantCode, variantBody) = if (variantUrl.isNotEmpty()) {
-                fetch(variantUrl, playbackHeaders)
-            } else {
-                -9 to ""
-            }
-            val (variantBare, _) = if (variantUrl.isNotEmpty()) {
-                fetch(variantUrl, null)
-            } else {
-                -9 to ""
-            }
-            val segmentRef = variantBody.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-                .orEmpty()
-            val segmentUrl = if (segmentRef.isNotEmpty() && variantUrl.isNotEmpty()) {
-                variantUrl.toHttpUrl().resolve(segmentRef)?.toString().orEmpty()
-            } else {
-                ""
-            }
-            val (segFull, _) = if (segmentUrl.isNotEmpty()) {
-                fetch(segmentUrl, playbackHeaders)
-            } else {
-                -9 to ""
-            }
-            val (segBare, _) = if (segmentUrl.isNotEmpty()) {
-                fetch(segmentUrl, null)
-            } else {
-                -9 to ""
-            }
-            fun hostOf(u: String): String = runCatching {
-                u.substringAfter("://").substringBefore("/")
-            }.getOrDefault("?")
-            throw RuntimeException(
-                "DMDBG3 master=$masterCode variant=$variantCode/$variantBare " +
-                    "seg=$segFull/$segBare@${hostOf(segmentUrl)} ref=${segmentRef.take(50)}",
-            )
-        }
-
         val videos = mutableListOf<Video>()
-        // The adaptive HLS master first: it is what the site's own
-        // player plays by default.
-        qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url")
+        // HLS: the player stack is refused (403) by the CDN
+        // director host that serves the master manifest, while
+        // this client's fetches all answer 200 — so expand the
+        // master here and hand the player the variant playlists
+        // (on the VOD host) directly, one Video per resolution.
+        // If the expansion fails, fall back to the master itself.
+        val autoUrl = qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url")
             ?.takeIf { it.isNotEmpty() }
-            ?.let { videos.add(Video(it, "Auto", it, playbackHeaders)) }
+        if (autoUrl != null) {
+            val expanded = runCatching { expandMaster(autoUrl, playbackHeaders) }
+                .getOrDefault(emptyList())
+            if (expanded.isNotEmpty()) {
+                videos.addAll(expanded)
+            } else {
+                videos.add(Video(autoUrl, "Auto", autoUrl, playbackHeaders))
+            }
+        }
         // Direct MP4 renditions, best first, when the video has any.
         val names = qualities.names()
         if (names != null) {
@@ -254,6 +210,30 @@ class Dailymotion : AnimeHttpSource() {
             }
         }
         return videos
+    }
+
+    private fun expandMaster(masterUrl: String, playbackHeaders: Headers): List<Video> {
+        val request = Request.Builder().url(masterUrl).headers(playbackHeaders).get().build()
+        val body = client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            resp.body.string()
+        }
+        val variants = mutableListOf<Video>()
+        var pendingHeight: Int? = null
+        for (rawLine in body.lines()) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingHeight = Regex("RESOLUTION=\\d+x(\\d+)").find(line)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+            } else if (line.startsWith("http")) {
+                val label = pendingHeight?.let { "${it}p" } ?: "Auto"
+                variants.add(Video(line, label, line, playbackHeaders))
+                pendingHeight = null
+            }
+        }
+        return variants.sortedByDescending {
+            it.quality.removeSuffix("p").toIntOrNull() ?: 0
+        }
     }
 
     private fun playbackHeaders(response: Response, pageUrl: String): Headers {
