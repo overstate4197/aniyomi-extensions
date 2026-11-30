@@ -174,10 +174,10 @@ class Dailymotion : AnimeHttpSource() {
         val pageUrl = "$baseUrl/video/" + response.request.url.toString().substringAfterLast("/")
         val playbackHeaders = playbackHeaders(response, pageUrl)
 
-        // DMDBG2: TEMP diagnostic — the master manifest answers
-        // 200 through this client, so walk the whole HLS chain
-        // (variant playlist, first segment) and vary the headers
-        // to find what the player-side fetch trips on.
+        // DMDBG3: TEMP diagnostic — master and variant answer
+        // 200 through this client even bare; the segment lines in
+        // the variant are relative, so resolve the first one
+        // against the variant URL and probe it, and show its form.
         run {
             val autoUrl = qualities.optJSONArray("auto")?.optJSONObject(0)?.optString("url").orEmpty()
             fun fetch(url: String, headers: Headers?): Pair<Int, String> = runCatching {
@@ -189,7 +189,6 @@ class Dailymotion : AnimeHttpSource() {
             }.getOrDefault(-1 to "")
 
             val (masterCode, masterBody) = fetch(autoUrl, playbackHeaders)
-            val (bareCode, _) = fetch(autoUrl, null)
             val variantUrl = masterBody.lineSequence()
                 .firstOrNull { it.startsWith("http") }
                 ?.trim().orEmpty()
@@ -198,20 +197,22 @@ class Dailymotion : AnimeHttpSource() {
             } else {
                 -9 to ""
             }
-            val segmentUrl = variantBody.lineSequence()
-                .firstOrNull { it.startsWith("http") }
-                ?.trim().orEmpty()
-            fun hostOf(u: String): String = runCatching {
-                u.substringAfter("://").substringBefore("/")
-            }.getOrDefault("?")
-            val noCookieHeaders = playbackHeaders.newBuilder().removeAll("Cookie").build()
-            val (segFull, _) = if (segmentUrl.isNotEmpty()) {
-                fetch(segmentUrl, playbackHeaders)
+            val (variantBare, _) = if (variantUrl.isNotEmpty()) {
+                fetch(variantUrl, null)
             } else {
                 -9 to ""
             }
-            val (segNoCookie, _) = if (segmentUrl.isNotEmpty()) {
-                fetch(segmentUrl, noCookieHeaders)
+            val segmentRef = variantBody.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                .orEmpty()
+            val segmentUrl = if (segmentRef.isNotEmpty() && variantUrl.isNotEmpty()) {
+                variantUrl.toHttpUrl().resolve(segmentRef)?.toString().orEmpty()
+            } else {
+                ""
+            }
+            val (segFull, _) = if (segmentUrl.isNotEmpty()) {
+                fetch(segmentUrl, playbackHeaders)
             } else {
                 -9 to ""
             }
@@ -220,10 +221,12 @@ class Dailymotion : AnimeHttpSource() {
             } else {
                 -9 to ""
             }
+            fun hostOf(u: String): String = runCatching {
+                u.substringAfter("://").substringBefore("/")
+            }.getOrDefault("?")
             throw RuntimeException(
-                "DMDBG2 master=$masterCode bare=$bareCode " +
-                    "variant=$variantCode@${hostOf(variantUrl)} " +
-                    "seg=$segFull/$segNoCookie/$segBare@${hostOf(segmentUrl)}",
+                "DMDBG3 master=$masterCode variant=$variantCode/$variantBare " +
+                    "seg=$segFull/$segBare@${hostOf(segmentUrl)} ref=${segmentRef.take(50)}",
             )
         }
 
