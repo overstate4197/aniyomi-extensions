@@ -22,10 +22,12 @@ import java.net.URLEncoder
  *    /videos/categories/<slug>?page=<n>
  *  - 精品 (vod):    detail /vod/view/<code>, listing /vod?page=<n>
  *
- * All sections share the same card markup: div.video-elem with
- * a.display for the link, div.img's background-image for the cover
- * and a.title for the title; 24 real cards per page (ad cards link
- * off-site and are filtered out by the href patterns).
+ * All sections share div.video-elem cards with a.display for the
+ * link and a.title for the title; 24 real cards per page (ad cards
+ * link off-site and are filtered out by the href patterns). The
+ * cover markup differs: main-section cards carry an
+ * <img class="img"> inside a.display, kedou/vod cards a div.img
+ * background-image (both handled in parseListing).
  *
  * Latest = main section listing; Popular = kedou top-rated listing
  * (the main section has no popularity sort). Search uses the site's
@@ -75,10 +77,16 @@ class Porny91 : AnimeHttpSource() {
             if (!seen.add(href)) return@mapNotNull null
             val title = card.selectFirst("a.title")?.text()?.trim()
                 ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val style = card.selectFirst("div.img")?.attr("style").orEmpty()
-            val thumb = BG_URL_REGEX.find(style)?.groupValues?.get(1)?.let {
-                if (it.startsWith("//")) "https:$it" else it
-            }
+            // Covers differ per section: the main section puts an
+            // <img class="img"> inside a.display, while kedou/vod use
+            // a div.img background-image. Prefer the img; the v14.1
+            // parser only read div.img, so main-section cards (the
+            // Latest tab) all ended up with no cover of their own.
+            val thumb = card.selectFirst("a.display img")?.attr("abs:src")
+                ?.takeIf { it.isNotBlank() }
+                ?: card.selectFirst("div.img")?.attr("style")
+                    ?.let { BG_URL_REGEX.find(it)?.groupValues?.get(1) }
+                    ?.let { if (it.startsWith("//")) "https:$it" else it }
             SAnime.create().apply {
                 setUrlWithoutDomain(href)
                 this.title = title

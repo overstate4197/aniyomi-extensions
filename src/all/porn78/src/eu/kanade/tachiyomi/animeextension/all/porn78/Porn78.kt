@@ -286,6 +286,7 @@ open class Porn78 : AnimeHttpSource() {
         // but the fallback episode points at the detail page: resolve
         // the chain from there. (The detail page mentions "mixdrop"
         // in plain text, so test for the iframe itself, not the word.)
+        var wrapperUrl = response.request.url.toString()
         var embedUrl = IFRAME_REGEX.find(html)?.groupValues?.get(1)
         if (embedUrl == null) {
             val videoId = VIDEO_ID_INPUT_REGEX.find(html)?.groupValues?.get(1)
@@ -293,13 +294,25 @@ open class Porn78 : AnimeHttpSource() {
             val detailPath = response.request.url.encodedPath
             val first = fetchLinksRetrying(videoId, detailPath).firstOrNull()
                 ?: return emptyList()
-            html = runCatching {
-                client.newCall(GET(first.second, headers)).execute().use { it.body.string() }
+            val wrapper = runCatching {
+                client.newCall(GET(first.second, headers)).execute()
             }.getOrNull() ?: return emptyList()
+            wrapperUrl = wrapper.request.url.toString()
+            html = wrapper.use { it.body.string() }
             embedUrl = IFRAME_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
         }
+        // Mixdrop serves the real player page (the packed script
+        // carrying MDCore.wurl) only when the embed request sends
+        // the wrapper page as Referer; without it the page has no
+        // wurl at all (verified 2026-11-30 both ways: with Referer
+        // the page holds the packed script, without it does not).
+        // Sending no Referer here was the "episode named right but
+        // No available videos" bug through v14.4.
+        val embedHeaders = headers.newBuilder()
+            .set("Referer", wrapperUrl)
+            .build()
         val embedResponse = runCatching {
-            client.newCall(GET(embedUrl, headers)).execute()
+            client.newCall(GET(embedUrl, embedHeaders)).execute()
         }.getOrNull() ?: return emptyList()
         val embedPageUrl = embedResponse.request.url.toString()
         val embedHtml = embedResponse.use { it.body.string() }
