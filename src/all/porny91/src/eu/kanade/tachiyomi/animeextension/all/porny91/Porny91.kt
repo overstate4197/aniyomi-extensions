@@ -159,8 +159,11 @@ class Porny91 : AnimeHttpSource() {
     private class MainSortFilter : AnimeFilter.Select<String>(
         "91视频ランキング（セクション=全部/91视频・キーワードなし時）",
         arrayOf(
-            "指定なし（HD）", "最新", "当前最热", "本月最热", "上月最热",
-            "最近得分", "本月讨论", "本月收藏", "收藏最多", "最近加精",
+            // Site labels, translated: 当前最热 / 本月最热 / 上月最热 /
+            // 最近得分 / 本月讨论 / 本月收藏 / 收藏最多 / 最近加精.
+            "指定なし（HD）", "最新", "今一番人気", "今月一番人気", "先月一番人気",
+            "最近の高評価", "今月のコメント数", "今月のお気に入り数",
+            "お気に入り最多", "最近の注目",
         ),
     ) {
         fun slug(): String = arrayOf(
