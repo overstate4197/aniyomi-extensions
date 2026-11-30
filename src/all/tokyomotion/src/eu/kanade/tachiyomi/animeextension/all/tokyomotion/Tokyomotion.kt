@@ -108,7 +108,14 @@ class Tokyomotion : AnimeHttpSource() {
             if (title.isBlank()) return@forEach
             anime += SAnime.create().apply {
                 this.title = title
-                setUrlWithoutDomain(href)
+                // Store only the canonical /video/<id>/ path:
+                // slugs are user-typed and can carry raw
+                // full-width spaces and other characters that
+                // corrupt the address when the app reassembles
+                // it (a doubled-domain URL was seen on-device).
+                // The site redirects the bare ID path to the
+                // canonical slug URL.
+                url = "/video/$id/"
                 thumbnail_url = thumbFrom(img)
             }
         }
