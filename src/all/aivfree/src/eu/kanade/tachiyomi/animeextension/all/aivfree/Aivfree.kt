@@ -92,18 +92,27 @@ class Aivfree : AnimeHttpSource() {
     // ============================== Search ==============================
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        // A selected category browses that section instead of searching.
+        if (query.isNotBlank()) {
+            // A typed query always runs the real search. Letting a
+            // selected category silently replace it with a section
+            // browse made the results look unrelated (the query was
+            // ignored entirely). DLE's combined category search
+            // needs numeric category IDs the site never exposes,
+            // so the query wins; the category applies to browsing.
+            val url = "$baseUrl/index.php".toHttpUrl().newBuilder()
+                .addQueryParameter("do", "search")
+                .addQueryParameter("subaction", "search")
+                .addQueryParameter("story", query)
+                .build()
+            return GET(url.toString(), headers)
+        }
+        // No query: a selected category browses that section.
         val slug = filters.filterIsInstance<CategoryFilter>().firstOrNull()?.slug().orEmpty()
         if (slug.isNotEmpty()) {
             val url = if (page <= 1) "$baseUrl/$slug/" else "$baseUrl/$slug/page/$page/"
             return GET(url, headers)
         }
-        val url = "$baseUrl/index.php".toHttpUrl().newBuilder()
-            .addQueryParameter("do", "search")
-            .addQueryParameter("subaction", "search")
-            .addQueryParameter("story", query)
-            .build()
-        return GET(url.toString(), headers)
+        return GET(listingUrl(page), headers)
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseListing(response)
