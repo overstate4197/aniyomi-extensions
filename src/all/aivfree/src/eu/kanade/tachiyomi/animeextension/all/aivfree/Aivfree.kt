@@ -30,7 +30,9 @@ import org.jsoup.nodes.Document
  * loadvid, ...). Each mirror becomes one episode; lplaygo (a lulustream
  * clone) is the reliably extractable host, the others are attempted
  * generically and fall back to the lplaygo mirror when they yield
- * nothing.
+ * nothing. Some posts carry no host textareas at all; their only embed
+ * is an iframe inside the description text (`.aiv-full-story`), which
+ * postEmbeds falls back to.
  */
 class Aivfree : AnimeHttpSource() {
 
@@ -155,10 +157,7 @@ class Aivfree : AnimeHttpSource() {
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         val pagePath = response.request.url.toString().removePrefix(baseUrl)
-        val hosts = document.select("textarea.aiv-host-source")
-            .map { it.text().trim() }
-            .filter { it.startsWith("http") }
-            .distinct()
+        val hosts = postEmbeds(document)
         return hosts.mapIndexed { index, embedUrl ->
             SEpisode.create().apply {
                 name = "Host ${index + 1} · ${hostLabel(embedUrl)}"
@@ -172,7 +171,7 @@ class Aivfree : AnimeHttpSource() {
         val host = runCatching { embedUrl.toHttpUrl().host }.getOrElse { "" }
         return when {
             host.contains("lplaygo") || host.contains("playmogo") -> "LPlay"
-            host.contains("luluvido") -> "LuluVido"
+            host.contains("luluvid") -> "LuluVido"
             host.contains("frstream") || host.contains("firestream") -> "Firestream"
             host.contains("peeplayer") || host.contains("peestream") -> "PeeStream"
             host.contains("loadvid") -> "LoadVid"
@@ -218,8 +217,24 @@ class Aivfree : AnimeHttpSource() {
     private fun parentEmbeds(pagePath: String): List<String> {
         val pageResponse = client.newCall(GET(baseUrl + pagePath, headers)).execute()
         val document = pageResponse.asJsoup()
-        return document.select("textarea.aiv-host-source")
+        return postEmbeds(document)
+    }
+
+    private fun postEmbeds(document: Document): List<String> {
+        val hosts = document.select("textarea.aiv-host-source")
             .map { it.text().trim() }
+            .filter { it.startsWith("http") }
+            .distinct()
+        if (hosts.isNotEmpty()) return hosts
+        // No host textareas: some posts embed their only player as an
+        // iframe in the description text (e.g. post 31378, whose
+        // toolbar is empty and whose description carries a LoadVid
+        // iframe). Without this fallback such posts get no episodes.
+        return document.select(".aiv-full-story iframe")
+            .map { el ->
+                val src = el.attr("abs:src").ifBlank { el.attr("src") }.trim()
+                if (src.startsWith("//")) "https:$src" else src
+            }
             .filter { it.startsWith("http") }
             .distinct()
     }
@@ -235,7 +250,7 @@ class Aivfree : AnimeHttpSource() {
     }
 
     private fun hostPreference(embedUrl: String): Int = when {
-        embedUrl.contains("lplaygo") || embedUrl.contains("luluvido") ||
+        embedUrl.contains("lplaygo") || embedUrl.contains("luluvid") ||
             embedUrl.contains("playmogo") -> 0
         embedUrl.contains("frstream") || embedUrl.contains("firestream") -> 1
         embedUrl.contains("peestream") || embedUrl.contains("peeplayer") -> 2
