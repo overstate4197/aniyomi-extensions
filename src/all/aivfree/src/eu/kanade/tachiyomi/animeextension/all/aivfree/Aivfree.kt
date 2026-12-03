@@ -351,16 +351,20 @@ class Aivfree : AnimeHttpSource() {
         // only (the site plays it through a blob URL); no playlist
         // file exists on the storage host (every conventional name
         // 404s, verified 2026-12-03) and the endpoint is POST-only
-        // (GET answers 405). Hand the player the playlist itself as
-        // a data URI — with two adjustments:
+        // (GET answers 405). Two delivery routes failed on-device:
+        // a data: URI is not probed as HLS by the player's ffmpeg
+        // (only the first segment ever played, ~4 s), so instead
+        // write the playlist to a local .m3u8 file in the app cache
+        // (java.io.tmpdir) and hand the player its file:// URL —
+        // a real .m3u8 extension makes the HLS demuxer engage.
+        // Adjustments to the playlist text:
         // - The segments are TS files disguised with a .png suffix,
         //   and ffmpeg's HLS demuxer rejects segment URLs whose
-        //   extension is not in allowed_segment_extensions: with the
-        //   raw playlist it stops after the first segment (~4 s of
-        //   playback). Append a dummy "?x=.ts" query to every
-        //   segment URL so the checked extension reads .ts; the
-        //   storage server ignores the query (range GET 206 and an
-        //   ffmpeg decode both verified 2026-12-03).
+        //   extension is not in allowed_segment_extensions. Append
+        //   a dummy "?x=.ts" query to every segment URL so the
+        //   checked extension reads .ts; the storage server ignores
+        //   the query (range GET 206 and an ffmpeg decode of a
+        //   rewritten segment both verified 2026-12-03).
         // - Append #EXT-X-ENDLIST when missing so the playlist is
         //   treated as VOD rather than a live stream.
         val fixedText = text.lines().joinToString("\n") { line ->
@@ -375,6 +379,18 @@ class Aivfree : AnimeHttpSource() {
         } else {
             fixedText.trimEnd() + "\n#EXT-X-ENDLIST\n"
         }
+        val safeHash = hash.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val fileUrl = runCatching {
+            val dir = System.getProperty("java.io.tmpdir") ?: "/tmp"
+            val file = java.io.File(dir, "aivfree_loadvid_$safeHash.m3u8")
+            file.writeText(vodText)
+            "file://" + file.absolutePath
+        }.getOrNull()
+        if (fileUrl != null) {
+            return listOf(Video(fileUrl, "LoadVid", fileUrl, videoHeaders))
+        }
+        // Fallback (plays only the first segment on current players,
+        // but better than nothing if the cache dir is unwritable).
         val dataUri = "data:application/vnd.apple.mpegurl;base64," +
             Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
