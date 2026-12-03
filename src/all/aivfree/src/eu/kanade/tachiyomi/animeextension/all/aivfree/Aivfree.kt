@@ -347,53 +347,62 @@ class Aivfree : AnimeHttpSource() {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
             if (variants.isNotEmpty()) return variants
         }
-        // Media playlist: resolve-token returns the playlist CONTENT
-        // only (the site plays it through a blob URL); no playlist
-        // file exists on the storage host (every conventional name
-        // 404s, verified 2026-12-03) and the endpoint is POST-only
-        // (GET answers 405). Two delivery routes failed on-device:
-        // a data: URI is not probed as HLS by the player's ffmpeg
-        // (only the first segment ever played, ~4 s), so instead
-        // write the playlist to a local .m3u8 file in the app cache
-        // (java.io.tmpdir) and hand the player its file:// URL —
-        // a real .m3u8 extension makes the HLS demuxer engage.
-        // Adjustments to the playlist text:
-        // - The segments are TS files disguised with a .png suffix,
-        //   and ffmpeg's HLS demuxer rejects segment URLs whose
-        //   extension is not in allowed_segment_extensions. Append
-        //   a dummy "?x=.ts" query to every segment URL so the
-        //   checked extension reads .ts; the storage server ignores
-        //   the query (range GET 206 and an ffmpeg decode of a
-        //   rewritten segment both verified 2026-12-03).
-        // - Append #EXT-X-ENDLIST when missing so the playlist is
-        //   treated as VOD rather than a live stream.
-        val fixedText = text.lines().joinToString("\n") { line ->
-            if (line.startsWith("http")) {
-                line + if (line.contains("?")) "&x=.ts" else "?x=.ts"
-            } else {
-                line
+        // Media playlist. LVDBG3 diagnostic build: separate the
+        // remaining unknowns in one device test — (a) did the local
+        // file write actually succeed, (b) does a 3-segment local
+        // playlist show ~12 s or ~4 s, (c) does a bare segment URL
+        // play standalone.
+        val rawLines = text.lines()
+        val segUrls = rawLines.filter { it.startsWith("http") }
+        fun withTs(u: String) = u + if (u.contains("?")) "&x=.ts" else "?x=.ts"
+        val headerLines = rawLines.takeWhile { !it.startsWith("#EXTINF") }
+        fun buildPlaylist(count: Int): String {
+            val sb = StringBuilder()
+            headerLines.forEach { sb.append(it).append("\n") }
+            var i = 0
+            var added = 0
+            while (i < rawLines.size && added < count) {
+                val l = rawLines[i]
+                if (l.startsWith("#EXTINF") && i + 1 < rawLines.size) {
+                    sb.append(l).append("\n")
+                    sb.append(withTs(rawLines[i + 1])).append("\n")
+                    added++
+                    i += 2
+                } else {
+                    i++
+                }
             }
+            sb.append("#EXT-X-ENDLIST\n")
+            return sb.toString()
         }
-        val vodText = if (fixedText.contains("#EXT-X-ENDLIST")) {
-            fixedText + "\n"
-        } else {
-            fixedText.trimEnd() + "\n#EXT-X-ENDLIST\n"
-        }
+        val tmpDir = System.getProperty("java.io.tmpdir") ?: "null"
         val safeHash = hash.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val fileUrl = runCatching {
-            val dir = System.getProperty("java.io.tmpdir") ?: "/tmp"
-            val file = java.io.File(dir, "aivfree_loadvid_$safeHash.m3u8")
-            file.writeText(vodText)
-            "file://" + file.absolutePath
-        }.getOrNull()
-        if (fileUrl != null) {
-            return listOf(Video(fileUrl, "LoadVid", fileUrl, videoHeaders))
+        var fullUrl: String? = null
+        var threeUrl: String? = null
+        var writeInfo = "tmp=$tmpDir"
+        runCatching {
+            val fullFile = java.io.File(tmpDir, "aivfree_loadvid_$safeHash.m3u8")
+            fullFile.writeText(buildPlaylist(segUrls.size))
+            fullUrl = "file://" + fullFile.absolutePath
+            writeInfo += " fullOK len=${fullFile.length()}"
+            val threeFile = java.io.File(tmpDir, "aivfree_loadvid_${safeHash}_3.m3u8")
+            threeFile.writeText(buildPlaylist(3))
+            threeUrl = "file://" + threeFile.absolutePath
+            writeInfo += " threeOK len=${threeFile.length()}"
+        }.onFailure { writeInfo += " WRITEFAIL ${it.javaClass.simpleName}:${it.message?.take(40)}" }
+        val out = mutableListOf<Video>()
+        threeUrl?.let { out += Video(it, "F3 three-seg file", it, videoHeaders) }
+        fullUrl?.let { out += Video(it, "FF full file", it, videoHeaders) }
+        if (segUrls.size >= 2) {
+            out += Video(segUrls[1], "S2 direct seg2", segUrls[1], videoHeaders)
         }
-        // Fallback (plays only the first segment on current players,
-        // but better than nothing if the cache dir is unwritable).
-        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
-            Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
+        out += Video(
+            "https://invalid.local/lvdbg3",
+            "ST $writeInfo".take(95),
+            "https://invalid.local/lvdbg3",
+            videoHeaders,
+        )
+        return out
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
