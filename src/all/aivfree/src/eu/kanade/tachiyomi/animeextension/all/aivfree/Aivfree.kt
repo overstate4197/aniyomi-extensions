@@ -347,36 +347,37 @@ class Aivfree : AnimeHttpSource() {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
             if (variants.isNotEmpty()) return variants
         }
-        // Media playlist. LVDBG2 diagnostic build: dump the playlist
-        // structure as dummy videos readable in the quality sheet.
-        val lines = text.lines()
-        val segIdx = lines.indices.filter { lines[it].startsWith("http") }
-        val tags = lines.filter { it.startsWith("#") }
-            .map { it.substringBefore(":").take(28) }
-            .groupingBy { it }.eachCount()
-            .entries.sortedByDescending { it.value }
-            .joinToString(" ") { "${it.key}=${it.value}" }
-        val steps = mutableListOf<String>()
-        steps += "len=${text.length} lines=${lines.size} segs=${segIdx.size} crlf=${text.contains("\r")} endlist=${text.contains("#EXT-X-ENDLIST")}"
-        steps += "tags: $tags"
-        steps += "firstEXTINF=" + (lines.firstOrNull { it.startsWith("#EXTINF") } ?: "none")
-        fun shortLine(s: String): String =
-            if (s.startsWith("http")) {
-                val u = runCatching { java.net.URL(s) }.getOrNull()
-                if (u != null) "URL ${u.protocol}://${u.host}/...${s.takeLast(14)}" else "URL? ${s.take(40)}"
+        // Media playlist: resolve-token returns the playlist CONTENT
+        // only (the site plays it through a blob URL); no playlist
+        // file exists on the storage host (every conventional name
+        // 404s, verified 2026-12-03) and the endpoint is POST-only
+        // (GET answers 405). Hand the player the playlist itself as
+        // a data URI — with two adjustments:
+        // - The segments are TS files disguised with a .png suffix,
+        //   and ffmpeg's HLS demuxer rejects segment URLs whose
+        //   extension is not in allowed_segment_extensions: with the
+        //   raw playlist it stops after the first segment (~4 s of
+        //   playback). Append a dummy "?x=.ts" query to every
+        //   segment URL so the checked extension reads .ts; the
+        //   storage server ignores the query (range GET 206 and an
+        //   ffmpeg decode both verified 2026-12-03).
+        // - Append #EXT-X-ENDLIST when missing so the playlist is
+        //   treated as VOD rather than a live stream.
+        val fixedText = text.lines().joinToString("\n") { line ->
+            if (line.startsWith("http")) {
+                line + if (line.contains("?")) "&x=.ts" else "?x=.ts"
             } else {
-                s.take(45)
+                line
             }
-        for (i in 0 until minOf(14, lines.size)) {
-            steps += "L$i: ${shortLine(lines[i])}"
         }
-        if (segIdx.size >= 2) {
-            val between = lines.subList(segIdx[0] + 1, segIdx[1]).joinToString(" | ") { shortLine(it) }
-            steps += "between1-2: ${between.take(90)}"
+        val vodText = if (fixedText.contains("#EXT-X-ENDLIST")) {
+            fixedText + "\n"
+        } else {
+            fixedText.trimEnd() + "\n#EXT-X-ENDLIST\n"
         }
-        return steps.map {
-            Video("https://invalid.local/lvdbg2", it.take(95), "https://invalid.local/lvdbg2", videoHeaders)
-        }
+        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
+            Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
