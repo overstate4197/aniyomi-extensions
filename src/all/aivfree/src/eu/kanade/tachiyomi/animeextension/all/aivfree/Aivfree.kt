@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.all.aivfree
 
+import android.util.Base64
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -327,21 +328,43 @@ class Aivfree : AnimeHttpSource() {
         val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
         val token = LOADVID_TOKEN_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
         val hash = LOADVID_HASH_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
-        // resolve-token returns the playlist CONTENT to a POST (the
-        // site plays it through a blob URL) and no playlist file
-        // exists on the storage host (every conventional name 404s,
-        // verified 2026-12-03). A data: URI of the playlist is not
-        // viable either (the player only ever saw ~3 s of it). Hand
-        // the player the endpoint itself as a GET URL with the token
-        // and hash as query parameters; the playlist it answers with
-        // (master or media) is handled by the player directly.
-        val getUrl = "https://cdn.loadvid.com/videos/resolve-token" +
-            "?token=${java.net.URLEncoder.encode(token, "UTF-8")}" +
-            "&hash=${java.net.URLEncoder.encode(hash, "UTF-8")}"
-        val getHeaders = videoHeaders.newBuilder()
-            .set("X-CSRF-TOKEN", csrf)
+        val body = JSONObject().put("token", token).put("hash", hash).toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url("https://cdn.loadvid.com/videos/resolve-token")
+            .post(body)
+            .headers(
+                headers.newBuilder()
+                    .set("Referer", embedUrl)
+                    .set("X-CSRF-TOKEN", csrf)
+                    .set("Accept", "application/vnd.apple.mpegurl,*/*")
+                    .build(),
+            )
             .build()
-        return listOf(Video(getUrl, "LoadVid", getUrl, getHeaders))
+        val text = client.newCall(request).execute().body.string()
+        if (!text.contains("#EXTM3U")) return emptyList()
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
+            if (variants.isNotEmpty()) return variants
+        }
+        // Media playlist: resolve-token returns the playlist CONTENT
+        // only (the site plays it through a blob URL); no playlist
+        // file exists on the storage host (every conventional name
+        // 404s, verified 2026-12-03) and the endpoint is POST-only
+        // (GET answers 405). Hand the player the playlist itself as
+        // a data URI — the segment URLs inside are absolute and
+        // fetch fine with the embed Referer. The served playlist has
+        // no #EXT-X-ENDLIST, so players treat it as a live stream
+        // and stop after the first segment (~3 s, seen on-device);
+        // append ENDLIST to make it a VOD playlist.
+        val vodText = if (text.contains("#EXT-X-ENDLIST")) {
+            text
+        } else {
+            text.trimEnd() + "\n#EXT-X-ENDLIST\n"
+        }
+        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
+            Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
