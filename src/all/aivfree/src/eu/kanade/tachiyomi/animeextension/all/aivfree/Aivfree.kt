@@ -369,24 +369,64 @@ class Aivfree : AnimeHttpSource() {
             if (variants.isNotEmpty()) return variants
         }
         // Media playlist: the segments are absolute URLs, but a player
-        // needs a playlist URL — probe the conventional sibling names in
-        // the first segment's directory.
-        val firstSegment = text.lines()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("http") } ?: return emptyList()
-        lvSteps += "media firstSeg=${firstSegment.take(70)}"
+        // needs a playlist URL. LVDBG round 2: record the segment URL
+        // in full and probe a batch of candidate playlist URLs derived
+        // from it; any candidate that answers with a playlist is used
+        // as the video, so a hit fixes playback on the spot.
+        val segLines = text.lines().map { it.trim() }.filter { it.startsWith("http") }
+        val firstSegment = segLines.firstOrNull() ?: return emptyList()
+        lvSteps += "media segs=${segLines.size} key=${text.contains("EXT-X-KEY")}"
+        lvSteps += "seg1=${firstSegment.take(90)}"
+        if (firstSegment.length > 90) lvSteps += "seg2=${firstSegment.drop(90).take(90)}"
         val segmentUrl = runCatching { firstSegment.toHttpUrl() }.getOrNull() ?: return emptyList()
-        for (name in listOf("playlist.m3u8", "index.m3u8", "master.m3u8")) {
-            val candidate = segmentUrl.newBuilder()
-                .removePathSegment(segmentUrl.pathSize - 1)
+        val segCode = runCatching {
+            val rangeHeaders = videoHeaders.newBuilder().set("Range", "bytes=0-0").build()
+            client.newCall(GET(firstSegment, rangeHeaders)).execute().code
+        }.getOrElse { -1 }
+        lvSteps += "segGET code=$segCode"
+        val lastIdx = segmentUrl.pathSize - 1
+        val candidates = mutableListOf<Pair<String, String>>()
+        for (name in listOf("playlist.m3u8", "index.m3u8", "master.m3u8", "video.m3u8", "hls.m3u8")) {
+            val url = segmentUrl.newBuilder()
+                .removePathSegment(lastIdx)
                 .addPathSegment(name)
-                .build()
-            val ok = runCatching {
-                client.newCall(GET(candidate.toString(), videoHeaders)).execute()
-                    .body.string().contains("#EXTM3U")
-            }.getOrElse { false }
-            lvSteps += "probe $name -> $ok"
-            if (ok) return listOf(Video(candidate.toString(), "LoadVid", candidate.toString(), videoHeaders))
+                .build().toString()
+            candidates += name to url
+        }
+        if (segmentUrl.pathSize >= 2) {
+            val dirName = segmentUrl.pathSegments[segmentUrl.pathSize - 2]
+            val parentUrl = segmentUrl.newBuilder()
+                .removePathSegment(lastIdx)
+                .removePathSegment(segmentUrl.pathSize - 2)
+                .addPathSegment("$dirName.m3u8")
+                .build().toString()
+            candidates += "parent:$dirName.m3u8" to parentUrl
+            val fileName = segmentUrl.pathSegments[lastIdx]
+            val swapUrl = segmentUrl.newBuilder()
+                .setPathSegment(lastIdx, fileName.substringBeforeLast('.') + ".m3u8")
+                .build().toString()
+            candidates += "swap:$fileName" to swapUrl
+        }
+        for ((label, candidate) in candidates) {
+            var code = -1
+            var isM3u8 = false
+            var isMaster = false
+            val hit = runCatching {
+                val resp = client.newCall(GET(candidate, videoHeaders)).execute()
+                code = resp.code
+                val bodyText = resp.body.string()
+                isM3u8 = bodyText.contains("#EXTM3U")
+                isMaster = bodyText.contains("#EXT-X-STREAM-INF")
+                bodyText
+            }.getOrNull()
+            lvSteps += "cand $label -> $code m3u8=$isM3u8"
+            if (hit != null && isM3u8) {
+                if (isMaster) {
+                    val variants = parseMasterText(hit, candidate, "LoadVid", videoHeaders)
+                    if (variants.isNotEmpty()) return variants
+                }
+                return listOf(Video(candidate, "LoadVid", candidate, videoHeaders))
+            }
         }
         return emptyList()
     }
