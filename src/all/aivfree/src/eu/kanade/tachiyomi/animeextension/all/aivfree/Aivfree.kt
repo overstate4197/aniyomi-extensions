@@ -347,62 +347,48 @@ class Aivfree : AnimeHttpSource() {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
             if (variants.isNotEmpty()) return variants
         }
-        // Media playlist. LVDBG3 diagnostic build: separate the
-        // remaining unknowns in one device test — (a) did the local
-        // file write actually succeed, (b) does a 3-segment local
-        // playlist show ~12 s or ~4 s, (c) does a bare segment URL
-        // play standalone.
-        val rawLines = text.lines()
-        val segUrls = rawLines.filter { it.startsWith("http") }
-        fun withTs(u: String) = u + if (u.contains("?")) "&x=.ts" else "?x=.ts"
-        val headerLines = rawLines.takeWhile { !it.startsWith("#EXTINF") }
-        fun buildPlaylist(count: Int): String {
-            val sb = StringBuilder()
-            headerLines.forEach { sb.append(it).append("\n") }
-            var i = 0
-            var added = 0
-            while (i < rawLines.size && added < count) {
-                val l = rawLines[i]
-                if (l.startsWith("#EXTINF") && i + 1 < rawLines.size) {
-                    sb.append(l).append("\n")
-                    sb.append(withTs(rawLines[i + 1])).append("\n")
-                    added++
-                    i += 2
-                } else {
-                    i++
-                }
+        // Media playlist: resolve-token returns the playlist CONTENT
+        // only (the site plays it through a blob URL); no playlist
+        // file exists on the storage host (every conventional name
+        // 404s, verified 2026-12-03) and the endpoint is POST-only
+        // (GET answers 405). The playlist therefore has to be served
+        // to the player by the extension itself, and it must be over
+        // HTTP: data: URIs and local file:// .m3u8 files are both
+        // consumed by the player as plain playlists whose first
+        // entry only ever plays (~4 s, verified on-device with a
+        // 3-segment test file), while an http(s) .m3u8 goes through
+        // the HLS demuxer properly. A tiny loopback HTTP server in
+        // this process serves the playlist at 127.0.0.1.
+        // Playlist text adjustments:
+        // - Segments are TS files disguised with a .png suffix and
+        //   ffmpeg's HLS demuxer rejects segment URLs whose extension
+        //   is not in allowed_segment_extensions, so append a dummy
+        //   "?x=.ts" query to every segment URL; the storage server
+        //   ignores the query (range GET 206 and an ffmpeg decode of
+        //   a rewritten segment both verified 2026-12-03).
+        // - Append #EXT-X-ENDLIST when missing (VOD, not live).
+        val fixedText = text.lines().joinToString("\n") { line ->
+            if (line.startsWith("http")) {
+                line + if (line.contains("?")) "&x=.ts" else "?x=.ts"
+            } else {
+                line
             }
-            sb.append("#EXT-X-ENDLIST\n")
-            return sb.toString()
         }
-        val tmpDir = System.getProperty("java.io.tmpdir") ?: "null"
+        val vodText = if (fixedText.contains("#EXT-X-ENDLIST")) {
+            fixedText + "\n"
+        } else {
+            fixedText.trimEnd() + "\n#EXT-X-ENDLIST\n"
+        }
         val safeHash = hash.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        var fullUrl: String? = null
-        var threeUrl: String? = null
-        var writeInfo = "tmp=$tmpDir"
-        runCatching {
-            val fullFile = java.io.File(tmpDir, "aivfree_loadvid_$safeHash.m3u8")
-            fullFile.writeText(buildPlaylist(segUrls.size))
-            fullUrl = "file://" + fullFile.absolutePath
-            writeInfo += " fullOK len=${fullFile.length()}"
-            val threeFile = java.io.File(tmpDir, "aivfree_loadvid_${safeHash}_3.m3u8")
-            threeFile.writeText(buildPlaylist(3))
-            threeUrl = "file://" + threeFile.absolutePath
-            writeInfo += " threeOK len=${threeFile.length()}"
-        }.onFailure { writeInfo += " WRITEFAIL ${it.javaClass.simpleName}:${it.message?.take(40)}" }
-        val out = mutableListOf<Video>()
-        threeUrl?.let { out += Video(it, "F3 three-seg file", it, videoHeaders) }
-        fullUrl?.let { out += Video(it, "FF full file", it, videoHeaders) }
-        if (segUrls.size >= 2) {
-            out += Video(segUrls[1], "S2 direct seg2", segUrls[1], videoHeaders)
+        val localUrl = runCatching { LoadVidPlaylistServer.serve(safeHash, vodText) }.getOrNull()
+        if (localUrl != null) {
+            return listOf(Video(localUrl, "LoadVid", localUrl, videoHeaders))
         }
-        out += Video(
-            "https://invalid.local/lvdbg3",
-            "ST $writeInfo".take(95),
-            "https://invalid.local/lvdbg3",
-            videoHeaders,
-        )
-        return out
+        // Fallback: data URI (only the first segment plays on
+        // current players, but better than nothing).
+        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
+            Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
@@ -555,5 +541,81 @@ class Aivfree : AnimeHttpSource() {
         private val STREAM_URL_REGEX = Regex("""https?://[^"'\s\\]+\.(?:m3u8|mp4)(?:\?[^"'\s\\]*)?""")
         private val RESOLUTION_REGEX = Regex("""(\d{3,4})p""")
         private val WORD_REGEX = Regex("""\w+""")
+    }
+}
+
+
+/**
+ * Minimal loopback HTTP server that serves generated HLS playlists
+ * to the player at http://127.0.0.1:<ephemeral port>/<name>.m3u8.
+ * Bound to 127.0.0.1 only; lives as long as the app process.
+ */
+private object LoadVidPlaylistServer {
+    private var serverSocket: java.net.ServerSocket? = null
+    private var port: Int = 0
+    private val playlists = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    @Synchronized
+    fun serve(name: String, text: String): String {
+        if (playlists.size > 8) playlists.clear()
+        playlists[name] = text
+        val existing = serverSocket
+        if (existing == null || existing.isClosed) {
+            val ss = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+            serverSocket = ss
+            port = ss.localPort
+            val thread = Thread {
+                while (!ss.isClosed) {
+                    val socket = try {
+                        ss.accept()
+                    } catch (e: Exception) {
+                        break
+                    }
+                    val handler = Thread { handle(socket) }
+                    handler.isDaemon = true
+                    handler.start()
+                }
+            }
+            thread.isDaemon = true
+            thread.name = "loadvid-playlist-server"
+            thread.start()
+        }
+        return "http://127.0.0.1:$port/$name.m3u8"
+    }
+
+    private fun handle(socket: java.net.Socket) {
+        try {
+            socket.soTimeout = 10_000
+            val reader = socket.getInputStream().bufferedReader()
+            val requestLine = reader.readLine() ?: ""
+            while (true) {
+                val line = reader.readLine()
+                if (line.isNullOrEmpty()) break
+            }
+            val path = requestLine.split(" ").getOrNull(1) ?: "/"
+            val name = path.substringBefore("?").trim('/').removeSuffix(".m3u8")
+            val text = playlists[name]
+            val out = socket.getOutputStream()
+            if (text != null) {
+                val body = text.toByteArray(Charsets.UTF_8)
+                out.write(
+                    ("HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/vnd.apple.mpegurl\r\n" +
+                        "Content-Length: ${body.size}\r\n" +
+                        "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII),
+                )
+                out.write(body)
+            } else {
+                out.write(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .toByteArray(Charsets.US_ASCII),
+                )
+            }
+            out.flush()
+        } catch (e: Exception) {
+            // Player went away mid-request; nothing to do.
+        } finally {
+            runCatching { socket.close() }
+        }
     }
 }
