@@ -44,6 +44,10 @@ class Aivfree : AnimeHttpSource() {
 
     override val supportsLatest = true
 
+    // LVDBG diagnostic state (remove with the diagnostic build).
+    private val lvSteps = mutableListOf<String>()
+    private var lastEmbedCode = 0
+
     // ============================== Listing ==============================
 
     override fun popularAnimeRequest(page: Int): Request {
@@ -194,6 +198,7 @@ class Aivfree : AnimeHttpSource() {
     }
 
     override fun videoListParse(response: Response): List<Video> {
+        lastEmbedCode = response.code
         val embedUrl = response.request.url.toString()
         val pagePath = response.request.headers[HEADER_PAGE_PATH] ?: ""
         val videos = runCatching {
@@ -268,8 +273,19 @@ class Aivfree : AnimeHttpSource() {
         // LoadVid: the play page carries an encrypted token + CSRF token;
         // POSTing them to /videos/resolve-token returns the m3u8 content.
         if (host.contains("loadvid")) {
-            return runCatching { extractLoadVid(embedUrl, html, videoHeaders) }
-                .getOrElse { emptyList() }
+            lvSteps.clear()
+            lvSteps += "embedCode=$lastEmbedCode host=$host htmlLen=${html.length}"
+            val found = runCatching { extractLoadVid(embedUrl, html, videoHeaders) }
+                .getOrElse { e ->
+                    lvSteps += "EXC ${e.javaClass.simpleName}: ${(e.message ?: "").take(60)}"
+                    emptyList()
+                }
+            if (found.isNotEmpty()) return found
+            // LVDBG diagnostic build: surface the steps as dummy videos
+            // so the user can read them in the player's quality menu.
+            return lvSteps.map {
+                Video("https://invalid.local/lvdbg", it.take(95), "https://invalid.local/lvdbg", videoHeaders)
+            }
         }
 
         // Firestream (frstream.life): the embed page carries an IP-bound
@@ -324,9 +340,11 @@ class Aivfree : AnimeHttpSource() {
     }
 
     private fun extractLoadVid(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
-        val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
-        val token = LOADVID_TOKEN_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
-        val hash = LOADVID_HASH_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
+        val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1)
+        val token = LOADVID_TOKEN_REGEX.find(html)?.groupValues?.get(1)
+        val hash = LOADVID_HASH_REGEX.find(html)?.groupValues?.get(1)
+        lvSteps += "csrf=${csrf != null} token=${token != null} hash=${hash != null}"
+        if (csrf == null || token == null || hash == null) return emptyList()
         val body = JSONObject().put("token", token).put("hash", hash).toString()
             .toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
@@ -340,10 +358,14 @@ class Aivfree : AnimeHttpSource() {
                     .build(),
             )
             .build()
-        val text = client.newCall(request).execute().body.string()
+        val postResponse = client.newCall(request).execute()
+        val text = postResponse.body.string()
+        lvSteps += "POST code=${postResponse.code} len=${text.length}"
+        lvSteps += text.replace("\n", " ").take(80)
         if (!text.contains("#EXTM3U")) return emptyList()
         if (text.contains("#EXT-X-STREAM-INF")) {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
+            lvSteps += "master variants=${variants.size}"
             if (variants.isNotEmpty()) return variants
         }
         // Media playlist: the segments are absolute URLs, but a player
@@ -352,6 +374,7 @@ class Aivfree : AnimeHttpSource() {
         val firstSegment = text.lines()
             .map { it.trim() }
             .firstOrNull { it.startsWith("http") } ?: return emptyList()
+        lvSteps += "media firstSeg=${firstSegment.take(70)}"
         val segmentUrl = runCatching { firstSegment.toHttpUrl() }.getOrNull() ?: return emptyList()
         for (name in listOf("playlist.m3u8", "index.m3u8", "master.m3u8")) {
             val candidate = segmentUrl.newBuilder()
@@ -362,6 +385,7 @@ class Aivfree : AnimeHttpSource() {
                 client.newCall(GET(candidate.toString(), videoHeaders)).execute()
                     .body.string().contains("#EXTM3U")
             }.getOrElse { false }
+            lvSteps += "probe $name -> $ok"
             if (ok) return listOf(Video(candidate.toString(), "LoadVid", candidate.toString(), videoHeaders))
         }
         return emptyList()
