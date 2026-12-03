@@ -347,24 +347,36 @@ class Aivfree : AnimeHttpSource() {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
             if (variants.isNotEmpty()) return variants
         }
-        // Media playlist: resolve-token returns the playlist CONTENT
-        // only (the site plays it through a blob URL); no playlist
-        // file exists on the storage host (every conventional name
-        // 404s, verified 2026-12-03) and the endpoint is POST-only
-        // (GET answers 405). Hand the player the playlist itself as
-        // a data URI — the segment URLs inside are absolute and
-        // fetch fine with the embed Referer. The served playlist has
-        // no #EXT-X-ENDLIST, so players treat it as a live stream
-        // and stop after the first segment (~3 s, seen on-device);
-        // append ENDLIST to make it a VOD playlist.
-        val vodText = if (text.contains("#EXT-X-ENDLIST")) {
-            text
-        } else {
-            text.trimEnd() + "\n#EXT-X-ENDLIST\n"
+        // Media playlist. LVDBG2 diagnostic build: dump the playlist
+        // structure as dummy videos readable in the quality sheet.
+        val lines = text.lines()
+        val segIdx = lines.indices.filter { lines[it].startsWith("http") }
+        val tags = lines.filter { it.startsWith("#") }
+            .map { it.substringBefore(":").take(28) }
+            .groupingBy { it }.eachCount()
+            .entries.sortedByDescending { it.value }
+            .joinToString(" ") { "${it.key}=${it.value}" }
+        val steps = mutableListOf<String>()
+        steps += "len=${text.length} lines=${lines.size} segs=${segIdx.size} crlf=${text.contains("\r")} endlist=${text.contains("#EXT-X-ENDLIST")}"
+        steps += "tags: $tags"
+        steps += "firstEXTINF=" + (lines.firstOrNull { it.startsWith("#EXTINF") } ?: "none")
+        fun shortLine(s: String): String =
+            if (s.startsWith("http")) {
+                val u = runCatching { java.net.URL(s) }.getOrNull()
+                if (u != null) "URL ${u.protocol}://${u.host}/...${s.takeLast(14)}" else "URL? ${s.take(40)}"
+            } else {
+                s.take(45)
+            }
+        for (i in 0 until minOf(14, lines.size)) {
+            steps += "L$i: ${shortLine(lines[i])}"
         }
-        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
-            Base64.encodeToString(vodText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
+        if (segIdx.size >= 2) {
+            val between = lines.subList(segIdx[0] + 1, segIdx[1]).joinToString(" | ") { shortLine(it) }
+            steps += "between1-2: ${between.take(90)}"
+        }
+        return steps.map {
+            Video("https://invalid.local/lvdbg2", it.take(95), "https://invalid.local/lvdbg2", videoHeaders)
+        }
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
