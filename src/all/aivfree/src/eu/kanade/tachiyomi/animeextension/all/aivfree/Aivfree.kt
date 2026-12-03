@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.all.aivfree
 
+import android.util.Base64
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -43,10 +44,6 @@ class Aivfree : AnimeHttpSource() {
     override val lang = "all"
 
     override val supportsLatest = true
-
-    // LVDBG diagnostic state (remove with the diagnostic build).
-    private val lvSteps = mutableListOf<String>()
-    private var lastEmbedCode = 0
 
     // ============================== Listing ==============================
 
@@ -198,7 +195,6 @@ class Aivfree : AnimeHttpSource() {
     }
 
     override fun videoListParse(response: Response): List<Video> {
-        lastEmbedCode = response.code
         val embedUrl = response.request.url.toString()
         val pagePath = response.request.headers[HEADER_PAGE_PATH] ?: ""
         val videos = runCatching {
@@ -273,19 +269,8 @@ class Aivfree : AnimeHttpSource() {
         // LoadVid: the play page carries an encrypted token + CSRF token;
         // POSTing them to /videos/resolve-token returns the m3u8 content.
         if (host.contains("loadvid")) {
-            lvSteps.clear()
-            lvSteps += "embedCode=$lastEmbedCode host=$host htmlLen=${html.length}"
-            val found = runCatching { extractLoadVid(embedUrl, html, videoHeaders) }
-                .getOrElse { e ->
-                    lvSteps += "EXC ${e.javaClass.simpleName}: ${(e.message ?: "").take(60)}"
-                    emptyList()
-                }
-            if (found.isNotEmpty()) return found
-            // LVDBG diagnostic build: surface the steps as dummy videos
-            // so the user can read them in the player's quality menu.
-            return lvSteps.map {
-                Video("https://invalid.local/lvdbg", it.take(95), "https://invalid.local/lvdbg", videoHeaders)
-            }
+            return runCatching { extractLoadVid(embedUrl, html, videoHeaders) }
+                .getOrElse { emptyList() }
         }
 
         // Firestream (frstream.life): the embed page carries an IP-bound
@@ -340,11 +325,9 @@ class Aivfree : AnimeHttpSource() {
     }
 
     private fun extractLoadVid(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
-        val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1)
-        val token = LOADVID_TOKEN_REGEX.find(html)?.groupValues?.get(1)
-        val hash = LOADVID_HASH_REGEX.find(html)?.groupValues?.get(1)
-        lvSteps += "csrf=${csrf != null} token=${token != null} hash=${hash != null}"
-        if (csrf == null || token == null || hash == null) return emptyList()
+        val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
+        val token = LOADVID_TOKEN_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
+        val hash = LOADVID_HASH_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
         val body = JSONObject().put("token", token).put("hash", hash).toString()
             .toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
@@ -358,77 +341,22 @@ class Aivfree : AnimeHttpSource() {
                     .build(),
             )
             .build()
-        val postResponse = client.newCall(request).execute()
-        val text = postResponse.body.string()
-        lvSteps += "POST code=${postResponse.code} len=${text.length}"
-        lvSteps += text.replace("\n", " ").take(80)
+        val text = client.newCall(request).execute().body.string()
         if (!text.contains("#EXTM3U")) return emptyList()
         if (text.contains("#EXT-X-STREAM-INF")) {
             val variants = parseMasterText(text, embedUrl, "LoadVid", videoHeaders)
-            lvSteps += "master variants=${variants.size}"
             if (variants.isNotEmpty()) return variants
         }
-        // Media playlist: the segments are absolute URLs, but a player
-        // needs a playlist URL. LVDBG round 2: record the segment URL
-        // in full and probe a batch of candidate playlist URLs derived
-        // from it; any candidate that answers with a playlist is used
-        // as the video, so a hit fixes playback on the spot.
-        val segLines = text.lines().map { it.trim() }.filter { it.startsWith("http") }
-        val firstSegment = segLines.firstOrNull() ?: return emptyList()
-        lvSteps += "media segs=${segLines.size} key=${text.contains("EXT-X-KEY")}"
-        lvSteps += "seg1=${firstSegment.take(90)}"
-        if (firstSegment.length > 90) lvSteps += "seg2=${firstSegment.drop(90).take(90)}"
-        val segmentUrl = runCatching { firstSegment.toHttpUrl() }.getOrNull() ?: return emptyList()
-        val segCode = runCatching {
-            val rangeHeaders = videoHeaders.newBuilder().set("Range", "bytes=0-0").build()
-            client.newCall(GET(firstSegment, rangeHeaders)).execute().code
-        }.getOrElse { -1 }
-        lvSteps += "segGET code=$segCode"
-        val lastIdx = segmentUrl.pathSize - 1
-        val candidates = mutableListOf<Pair<String, String>>()
-        for (name in listOf("playlist.m3u8", "index.m3u8", "master.m3u8", "video.m3u8", "hls.m3u8")) {
-            val url = segmentUrl.newBuilder()
-                .removePathSegment(lastIdx)
-                .addPathSegment(name)
-                .build().toString()
-            candidates += name to url
-        }
-        if (segmentUrl.pathSize >= 2) {
-            val dirName = segmentUrl.pathSegments[segmentUrl.pathSize - 2]
-            val parentUrl = segmentUrl.newBuilder()
-                .removePathSegment(lastIdx)
-                .removePathSegment(segmentUrl.pathSize - 2)
-                .addPathSegment("$dirName.m3u8")
-                .build().toString()
-            candidates += "parent:$dirName.m3u8" to parentUrl
-            val fileName = segmentUrl.pathSegments[lastIdx]
-            val swapUrl = segmentUrl.newBuilder()
-                .setPathSegment(lastIdx, fileName.substringBeforeLast('.') + ".m3u8")
-                .build().toString()
-            candidates += "swap:$fileName" to swapUrl
-        }
-        for ((label, candidate) in candidates) {
-            var code = -1
-            var isM3u8 = false
-            var isMaster = false
-            val hit = runCatching {
-                val resp = client.newCall(GET(candidate, videoHeaders)).execute()
-                code = resp.code
-                val bodyText = resp.body.string()
-                isM3u8 = bodyText.contains("#EXTM3U")
-                isMaster = bodyText.contains("#EXT-X-STREAM-INF")
-                bodyText
-            }.getOrNull()
-            lvSteps += "cand $label -> $code m3u8=$isM3u8"
-            if (hit != null && isM3u8) {
-                if (isMaster) {
-                    val variants = parseMasterText(hit, candidate, "LoadVid", videoHeaders)
-                    if (variants.isNotEmpty()) return variants
-                }
-                return listOf(Video(candidate, "LoadVid", candidate, videoHeaders))
-            }
-        }
-        return emptyList()
+        // Media playlist: resolve-token returns the playlist CONTENT
+        // only (the site plays it through a blob URL) — there is no
+        // playlist file on the storage host (playlist/index/master/
+        // video/hls .m3u8 in the segment directory all 404, verified
+        // on-device 2026-12-03). Hand the player the playlist itself
+        // as a data URI: the segment URLs inside are absolute and
+        // fetch fine with the embed Referer (range GET answered 206).
+        val dataUri = "data:application/vnd.apple.mpegurl;base64," +
+            Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return listOf(Video(dataUri, "LoadVid", dataUri, videoHeaders))
     }
 
     private fun extractFirestream(embedUrl: String, html: String, videoHeaders: Headers): List<Video> {
