@@ -9,6 +9,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
@@ -36,6 +37,25 @@ class Tnaflix : AnimeHttpSource() {
     override val lang = "all"
 
     override val supportsLatest = true
+
+    // The site's WAF answers the app's default identity with
+    // intermittent HTTP 429 (seen on-device 2026-12-08 while the
+    // same pages answered 200 to every UA from the build VM), so
+    // present a current desktop Chrome identity — the same fix
+    // that cleared PimpBunny's bot wall.
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Safari/537.36",
+        )
+        .set(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9," +
+                "image/avif,image/webp,image/apng,*/*;q=0.8",
+        )
+        .set("Accept-Language", "ja,en-US;q=0.7,en;q=0.3")
 
     // ============================== Popular / Latest ==============================
 
