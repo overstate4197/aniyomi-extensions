@@ -16,7 +16,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URLDecoder
 import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
 
 /**
  * 91Porna (91porna.com) — covers the site's main /comic video
@@ -68,7 +75,7 @@ class Porna91 : AnimeHttpSource() {
             SAnime.create().apply {
                 this.title = title
                 setUrlWithoutDomain(href)
-                thumbnail_url = img?.attr("data-src")?.takeIf { it.isNotEmpty() }
+                thumbnail_url = thumbUrl(img?.attr("data-src")?.takeIf { it.isNotEmpty() })
             }
         }
         var maxPage = currentPage
@@ -124,7 +131,7 @@ class Porna91 : AnimeHttpSource() {
             }
             val thumbs = vo.optJSONArray("thumbnailUrl")
             if (thumbs != null && thumbs.length() > 0) {
-                anime.thumbnail_url = thumbs.optString(0)
+                anime.thumbnail_url = thumbUrl(thumbs.optString(0))
             }
         }
         if (anime.title.isEmpty()) {
@@ -132,7 +139,9 @@ class Porna91 : AnimeHttpSource() {
                 ?.substringBefore(" - ")?.trim().orEmpty()
         }
         if (anime.thumbnail_url.isNullOrEmpty()) {
-            anime.thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
+            anime.thumbnail_url = thumbUrl(
+                document.selectFirst("meta[property=og:image]")?.attr("content"),
+            )
         }
         anime.status = SAnime.COMPLETED
         return anime
@@ -206,6 +215,124 @@ class Porna91 : AnimeHttpSource() {
         if (hevc.isNotEmpty()) videos += Video(hevc, "HEVC", hevc, videoHeaders)
         if (videos.isEmpty()) throw Exception("再生URLがありません")
         return videos
+    }
+
+    // ============================== Thumbnails ==============================
+
+    /**
+     * The site's poster CDN serves AES-128-CBC-encrypted bytes (the
+     * web player decrypts them in crypto_image.js with a hardcoded
+     * key/iv), so image loaders cannot render the raw URLs. Route
+     * thumbnails through a tiny loopback server that fetches,
+     * decrypts when needed, and serves plain image bytes — the same
+     * pattern as AIVFree's LoadVid playlist server. Plain images
+     * (magic bytes intact) pass through untouched.
+     */
+    private fun thumbUrl(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        ImageDecryptServer.ensureStarted { url ->
+            val req = Request.Builder().url(url).headers(headers).build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body.bytes()
+            }
+        }
+        return ImageDecryptServer.urlFor(raw)
+    }
+
+    object ImageDecryptServer {
+        private val keySpec = SecretKeySpec("f5d965df75336270".toByteArray(Charsets.UTF_8), "AES")
+        private val ivSpec = IvParameterSpec("97b60394abc2fbe1".toByteArray(Charsets.UTF_8))
+
+        @Volatile
+        private var port: Int = 0
+
+        @Volatile
+        private var fetcher: ((String) -> ByteArray?)? = null
+
+        private val cache = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>): Boolean =
+                size > 48
+        }
+
+        fun ensureStarted(fetch: (String) -> ByteArray?) {
+            fetcher = fetch
+            if (port != 0) return
+            synchronized(this) {
+                if (port != 0) return
+                val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+                port = socket.localPort
+                thread(isDaemon = true, name = "porna91-img") {
+                    while (!socket.isClosed) {
+                        val conn = try {
+                            socket.accept()
+                        } catch (e: Exception) {
+                            break
+                        }
+                        thread(isDaemon = true) { handle(conn) }
+                    }
+                }
+            }
+        }
+
+        fun urlFor(raw: String): String =
+            "http://127.0.0.1:$port/i?u=${URLEncoder.encode(raw, "UTF-8")}"
+
+        private fun handle(conn: java.net.Socket) {
+            conn.use { s ->
+                try {
+                    val reader = s.getInputStream().bufferedReader()
+                    val requestLine = reader.readLine() ?: return
+                    while (true) {
+                        val line = reader.readLine()
+                        if (line.isNullOrEmpty()) break
+                    }
+                    val target = requestLine.split(' ').getOrNull(1) ?: return
+                    val query = target.substringAfter('?', "")
+                    val encoded = query.split('&')
+                        .firstOrNull { it.startsWith("u=") }?.substring(2)
+                        ?: return
+                    val rawUrl = URLDecoder.decode(encoded, "UTF-8")
+                    val bytes = synchronized(cache) { cache[rawUrl] }
+                        ?: fetcher?.invoke(rawUrl)?.let { fetched ->
+                            val plain = decodeIfEncrypted(fetched)
+                            synchronized(cache) { cache[rawUrl] = plain }
+                            plain
+                        }
+                    val out = s.getOutputStream()
+                    if (bytes == null) {
+                        out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    } else {
+                        val type = when {
+                            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
+                            bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "image/png"
+                            bytes.size >= 12 && bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() -> "image/webp"
+                            else -> "image/jpeg"
+                        }
+                        out.write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray(),
+                        )
+                        out.write(bytes)
+                    }
+                    out.flush()
+                } catch (e: Exception) {
+                    // A failed thumbnail must not take the server down.
+                }
+            }
+        }
+
+        private fun decodeIfEncrypted(bytes: ByteArray): ByteArray {
+            if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) return bytes
+            if (bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) return bytes
+            if (bytes.size >= 6 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte()) return bytes
+            if (bytes.size >= 12 && bytes[0] == 0x52.toByte() && bytes[8] == 0x57.toByte()) return bytes
+            return try {
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
+                cipher.doFinal(bytes)
+            } catch (e: Exception) {
+                bytes
+            }
+        }
     }
 
     // ============================== Filters ==============================
