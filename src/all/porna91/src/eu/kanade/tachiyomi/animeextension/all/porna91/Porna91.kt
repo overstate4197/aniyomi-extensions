@@ -131,7 +131,7 @@ class Porna91 : AnimeHttpSource() {
             }
             val thumbs = vo.optJSONArray("thumbnailUrl")
             if (thumbs != null && thumbs.length() > 0) {
-                anime.thumbnail_url = thumbUrl(thumbs.optString(0))
+                anime.thumbnail_url = verifiedThumbUrl(thumbs.optString(0))
             }
         }
         if (anime.title.isEmpty()) {
@@ -139,7 +139,7 @@ class Porna91 : AnimeHttpSource() {
                 ?.substringBefore(" - ")?.trim().orEmpty()
         }
         if (anime.thumbnail_url.isNullOrEmpty()) {
-            anime.thumbnail_url = thumbUrl(
+            anime.thumbnail_url = verifiedThumbUrl(
                 document.selectFirst("meta[property=og:image]")?.attr("content"),
             )
         }
@@ -230,13 +230,24 @@ class Porna91 : AnimeHttpSource() {
      */
     private fun thumbUrl(raw: String?): String? {
         if (raw.isNullOrEmpty()) return null
-        ImageDecryptServer.ensureStarted { url ->
-            val req = Request.Builder().url(url).headers(headers).build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body.bytes()
-            }
-        }
+        ImageDecryptServer.ensureStarted()
         return ImageDecryptServer.urlFor(raw)
+    }
+
+    /**
+     * Details thumbnails come from a different CDN
+     * (expose.eisees.com) whose responses can be empty; setting one
+     * blindly would replace the working listing poster with a blank.
+     * Only adopt a details thumbnail after fetching it once and
+     * confirming it decodes to a real image; otherwise leave the
+     * field unset so the listing poster survives.
+     */
+    private fun verifiedThumbUrl(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        ImageDecryptServer.ensureStarted()
+        val bytes = ImageDecryptServer.fetchRaw(raw) ?: return null
+        if (ImageDecryptServer.decodeImage(bytes) == null) return null
+        return thumbUrl(raw)
     }
 
     object ImageDecryptServer {
@@ -246,20 +257,32 @@ class Porna91 : AnimeHttpSource() {
         @Volatile
         private var port: Int = 0
 
-        @Volatile
-        private var fetcher: ((String) -> ByteArray?)? = null
+        // A dedicated client: sharing the app's client put poster
+        // fetches in the same per-host dispatcher queue as the app's
+        // own calls, which starved some posters into timeouts
+        // (intermittent blanks while scrolling).
+        private val imageClient: okhttp3.OkHttpClient by lazy {
+            val dispatcher = okhttp3.Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 16
+            }
+            okhttp3.OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+        }
 
         private val cache = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>): Boolean =
                 size > 48
         }
 
-        fun ensureStarted(fetch: (String) -> ByteArray?) {
-            fetcher = fetch
+        fun ensureStarted() {
             if (port != 0) return
             synchronized(this) {
                 if (port != 0) return
-                val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+                val socket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
                 port = socket.localPort
                 thread(isDaemon = true, name = "porna91-img") {
                     while (!socket.isClosed) {
@@ -277,9 +300,37 @@ class Porna91 : AnimeHttpSource() {
         fun urlFor(raw: String): String =
             "http://127.0.0.1:$port/i?u=${URLEncoder.encode(raw, "UTF-8")}"
 
+        /** Fetch raw bytes with one retry; null on failure. */
+        fun fetchRaw(url: String): ByteArray? {
+            repeat(2) {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header(
+                            "User-Agent",
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                                "Chrome/131.0.0.0 Safari/537.36",
+                        )
+                        .header("Referer", "https://91porna.com/")
+                        .build()
+                    imageClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body.bytes()
+                            if (body.isNotEmpty()) return body
+                        }
+                    }
+                } catch (e: Exception) {
+                    // fall through to the retry
+                }
+            }
+            return null
+        }
+
         private fun handle(conn: java.net.Socket) {
             conn.use { s ->
                 try {
+                    s.soTimeout = 15000
                     val reader = s.getInputStream().bufferedReader()
                     val requestLine = reader.readLine() ?: return
                     while (true) {
@@ -293,19 +344,19 @@ class Porna91 : AnimeHttpSource() {
                         ?: return
                     val rawUrl = URLDecoder.decode(encoded, "UTF-8")
                     val bytes = synchronized(cache) { cache[rawUrl] }
-                        ?: fetcher?.invoke(rawUrl)?.let { fetched ->
-                            val plain = decodeIfEncrypted(fetched)
-                            synchronized(cache) { cache[rawUrl] = plain }
-                            plain
+                        ?: fetchRaw(rawUrl)?.let { fetched ->
+                            decodeImage(fetched)?.also { plain ->
+                                synchronized(cache) { cache[rawUrl] = plain }
+                            }
                         }
                     val out = s.getOutputStream()
                     if (bytes == null) {
                         out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                     } else {
                         val type = when {
-                            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
                             bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "image/png"
                             bytes.size >= 12 && bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() -> "image/webp"
+                            bytes.size >= 6 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() -> "image/gif"
                             else -> "image/jpeg"
                         }
                         out.write(
@@ -320,18 +371,30 @@ class Porna91 : AnimeHttpSource() {
             }
         }
 
-        private fun decodeIfEncrypted(bytes: ByteArray): ByteArray {
-            if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) return bytes
-            if (bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) return bytes
-            if (bytes.size >= 6 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte()) return bytes
-            if (bytes.size >= 12 && bytes[0] == 0x52.toByte() && bytes[8] == 0x57.toByte()) return bytes
-            return try {
+        private fun hasImageMagic(bytes: ByteArray): Boolean {
+            if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) return true
+            if (bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()) return true
+            if (bytes.size >= 6 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte()) return true
+            if (bytes.size >= 12 && bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() && bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte()) return true
+            return false
+        }
+
+        /**
+         * Returns displayable image bytes, or null when the payload
+         * is empty or cannot be turned into an image (so callers can
+         * fail instead of serving a blank).
+         */
+        fun decodeImage(bytes: ByteArray): ByteArray? {
+            if (bytes.isEmpty()) return null
+            if (hasImageMagic(bytes)) return bytes
+            val plain = try {
                 val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                 cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
                 cipher.doFinal(bytes)
             } catch (e: Exception) {
-                bytes
+                return null
             }
+            return if (hasImageMagic(plain)) plain else null
         }
     }
 
