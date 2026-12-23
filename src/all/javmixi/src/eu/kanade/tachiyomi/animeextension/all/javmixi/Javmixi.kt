@@ -167,8 +167,14 @@ class Javmixi : AnimeHttpSource() {
         val separator = if (document.location().contains('?')) "&" else "?"
         val episodes = mutableListOf<SEpisode>()
         parts.forEachIndexed { partIndex, part ->
-            val title = titles[partIndex]
-                ?: if (parts.size == 1) "Video" else "パート${part.label}"
+            // Single-part posts: the content title equals the post
+            // title, and the app hides an episode name that duplicates
+            // it, leaving a blank row. Use a plain label instead.
+            val title = if (parts.size == 1) {
+                "Video"
+            } else {
+                titles[partIndex] ?: "パート${part.label}"
+            }
             part.streams.forEachIndexed { serverIndex, (serverName, _) ->
                 episodes += SEpisode.create().apply {
                     name = if (part.streams.size == 1) {
