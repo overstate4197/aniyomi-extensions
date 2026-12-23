@@ -367,8 +367,12 @@ class Javmixi : AnimeHttpSource() {
         )
         val match = PASS_MD5_REGEX.find(html)?.value
             ?: return diag("pass_md5 matchなし")
+        // Classic form carries ?token=...; newer form ends the path
+        // with the token segment instead.
         val token = TOKEN_REGEX.find(match)?.groupValues?.get(1)
-            ?: return diag("tokenなし match=" + match.take(80))
+            ?: match.substringAfterLast('/').substringBefore('?')
+                .takeIf { it.isNotBlank() }
+            ?: return diag("tokenなし len=" + match.length + " tail=" + match.takeLast(70))
         val host = embedUrl.toHttpUrl().host
         val passHeaders = headers.newBuilder()
             .set("Referer", embedUrl)
