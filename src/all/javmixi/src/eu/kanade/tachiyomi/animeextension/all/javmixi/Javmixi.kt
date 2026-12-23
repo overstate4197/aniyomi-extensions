@@ -273,8 +273,8 @@ class Javmixi : AnimeHttpSource() {
         if (html.isBlank()) {
             return listOf(
                 Video(embedUrl, "診断: 空応答 status=" + response.code, embedUrl, embedHeaders),
-                Video(embedUrl, "診断2: " + embedUrl, embedUrl, embedHeaders),
-                Video(embedUrl, "診断3: 閉じるには戻る", embedUrl, embedHeaders),
+                Video(embedUrl + "#diag2", "診断2: " + embedUrl, embedUrl + "#diag2", embedHeaders),
+                Video(embedUrl + "#diag3", "診断3: 閉じるには戻る", embedUrl + "#diag3", embedHeaders),
             )
         }
         val diag = "診断: status=" + response.code + " len=" + html.length +
@@ -334,8 +334,8 @@ class Javmixi : AnimeHttpSource() {
             // Several entries so the quality picker stays open instead
             // of auto-playing (and instantly closing) a single item.
             videos += Video(embedUrl, diag, embedUrl, embedHeaders)
-            videos += Video(embedUrl, "診断2: " + embedUrl, embedUrl, embedHeaders)
-            videos += Video(embedUrl, "診断3: 閉じるには戻る", embedUrl, embedHeaders)
+            videos += Video(embedUrl + "#diag2", "診断2: " + embedUrl, embedUrl + "#diag2", embedHeaders)
+            videos += Video(embedUrl + "#diag3", "診断3: 閉じるには戻る", embedUrl + "#diag3", embedHeaders)
         }
         return videos
     }
