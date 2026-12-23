@@ -185,6 +185,18 @@ class Javmixi : AnimeHttpSource() {
                 }
             }
         }
+        // Diagnostic: surface the first embed's resolution result in
+        // the episode name so it can be read without opening the player.
+        val firstStream = parts.firstOrNull()?.streams?.firstOrNull()
+        if (firstStream != null && episodes.isNotEmpty()) {
+            val diag = runCatching {
+                resolveEmbed(firstStream.second, firstStream.first)
+                    .firstOrNull()?.quality
+            }.getOrNull()
+            if (diag != null) {
+                episodes[0].name = diag + " | " + episodes[0].name
+            }
+        }
         return episodes
     }
 
