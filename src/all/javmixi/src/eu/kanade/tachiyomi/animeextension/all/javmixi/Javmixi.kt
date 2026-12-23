@@ -185,18 +185,6 @@ class Javmixi : AnimeHttpSource() {
                 }
             }
         }
-        // Diagnostic: surface the first embed's resolution result in
-        // the episode name so it can be read without opening the player.
-        val firstStream = parts.firstOrNull()?.streams?.firstOrNull()
-        if (firstStream != null && episodes.isNotEmpty()) {
-            val diag = runCatching {
-                resolveEmbed(firstStream.second, firstStream.first)
-                    .firstOrNull()?.quality
-            }.getOrNull()
-            if (diag != null) {
-                episodes[0].name = diag + " | " + episodes[0].name
-            }
-        }
         return episodes
     }
 
@@ -282,18 +270,7 @@ class Javmixi : AnimeHttpSource() {
             .build()
         val response = client.newCall(GET(embedUrl, embedHeaders)).execute()
         val html = response.body.string()
-        if (html.isBlank()) {
-            return listOf(
-                Video(embedUrl, "診断: 空応答 status=" + response.code, embedUrl, embedHeaders),
-                Video(embedUrl + "#diag2", "診断2: " + embedUrl, embedUrl + "#diag2", embedHeaders),
-                Video(embedUrl + "#diag3", "診断3: 閉じるには戻る", embedUrl + "#diag3", embedHeaders),
-            )
-        }
-        val diag = "診断: status=" + response.code + " len=" + html.length +
-            " pass_md5=" + html.contains("pass_md5/") +
-            " blocked=" + html.contains("blocked", ignoreCase = true) +
-            " challenge=" + (html.contains("ddos-guard", ignoreCase = true) ||
-                html.contains("Just a moment", ignoreCase = true))
+        if (html.isBlank()) return emptyList()
 
         // DoodStream-family players (SERVER DD / my3cloud) hide the
         // stream behind a pass_md5 handshake instead of a plain URL.
@@ -342,13 +319,6 @@ class Javmixi : AnimeHttpSource() {
                 videos += Video(url, quality, url, videoHeaders)
             }
         }
-        if (videos.isEmpty()) {
-            // Several entries so the quality picker stays open instead
-            // of auto-playing (and instantly closing) a single item.
-            videos += Video(embedUrl, diag, embedUrl, embedHeaders)
-            videos += Video(embedUrl + "#diag2", "診断2: " + embedUrl, embedUrl + "#diag2", embedHeaders)
-            videos += Video(embedUrl + "#diag3", "診断3: 閉じるには戻る", embedUrl + "#diag3", embedHeaders)
-        }
         return videos
     }
 
@@ -359,32 +329,20 @@ class Javmixi : AnimeHttpSource() {
      * suffix and the token/expiry query.
      */
     private fun resolveDood(embedUrl: String, html: String, label: String?): List<Video> {
-        val diagHeaders = headers.newBuilder().set("Referer", embedUrl).build()
-        fun diag(msg: String): List<Video> = listOf(
-            Video(embedUrl, "診断D: " + msg, embedUrl, diagHeaders),
-            Video(embedUrl + "#diag2", "診断2: dood", embedUrl + "#diag2", diagHeaders),
-            Video(embedUrl + "#diag3", "診断3: 閉じるには戻る", embedUrl + "#diag3", diagHeaders),
-        )
-        val match = PASS_MD5_REGEX.find(html)?.value
-            ?: return diag("pass_md5 matchなし")
+        val match = PASS_MD5_REGEX.find(html)?.value ?: return emptyList()
         // Classic form carries ?token=...; newer form ends the path
         // with the token segment instead.
         val token = TOKEN_REGEX.find(match)?.groupValues?.get(1)
             ?: match.substringAfterLast('/').substringBefore('?')
                 .takeIf { it.isNotBlank() }
-            ?: return diag("tokenなし len=" + match.length + " tail=" + match.takeLast(70))
+            ?: return emptyList()
         val host = embedUrl.toHttpUrl().host
         val passHeaders = headers.newBuilder()
             .set("Referer", embedUrl)
             .build()
         val response = client.newCall(GET("https://$host/$match", passHeaders)).execute()
         val base = response.body.string().trim()
-        if (!base.startsWith("http")) {
-            return diag(
-                "pass status=" + response.code + " len=" + base.length +
-                    " head=" + base.take(60).replace("\n", " "),
-            )
-        }
+        if (!base.startsWith("http")) return emptyList()
         val random = (1..10).map { RANDOM_CHARS[Random.nextInt(RANDOM_CHARS.length)] }
             .joinToString("")
         val url = base + random + "?token=" + token + "&expiry=" + System.currentTimeMillis()
