@@ -270,7 +270,16 @@ class Javmixi : AnimeHttpSource() {
             .build()
         val response = client.newCall(GET(embedUrl, embedHeaders)).execute()
         val html = response.body.string()
-        if (html.isBlank()) return emptyList()
+        if (html.isBlank()) {
+            return listOf(
+                Video(embedUrl, "診断: 空応答 status=" + response.code, embedUrl, embedHeaders),
+            )
+        }
+        val diag = "診断: status=" + response.code + " len=" + html.length +
+            " pass_md5=" + html.contains("pass_md5/") +
+            " blocked=" + html.contains("blocked", ignoreCase = true) +
+            " challenge=" + (html.contains("ddos-guard", ignoreCase = true) ||
+                html.contains("Just a moment", ignoreCase = true))
 
         // DoodStream-family players (SERVER DD / my3cloud) hide the
         // stream behind a pass_md5 handshake instead of a plain URL.
@@ -318,6 +327,9 @@ class Javmixi : AnimeHttpSource() {
                 val quality = if (resolution != null) "$base ${resolution}p" else base
                 videos += Video(url, quality, url, videoHeaders)
             }
+        }
+        if (videos.isEmpty()) {
+            videos += Video(embedUrl, diag, embedUrl, embedHeaders)
         }
         return videos
     }
