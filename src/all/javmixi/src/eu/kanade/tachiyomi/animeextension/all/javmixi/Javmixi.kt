@@ -16,6 +16,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
 import org.jsoup.nodes.Document
+import kotlin.random.Random
 
 class Javmixi : AnimeHttpSource() {
 
@@ -271,6 +272,14 @@ class Javmixi : AnimeHttpSource() {
         val html = response.body.string()
         if (html.isBlank()) return emptyList()
 
+        // DoodStream-family players (SERVER DD / my3cloud) hide the
+        // stream behind a pass_md5 handshake instead of a plain URL.
+        if (html.contains("pass_md5/")) {
+            val dood = runCatching { resolveDood(embedUrl, html, label) }
+                .getOrElse { emptyList() }
+            if (dood.isNotEmpty()) return dood
+        }
+
         val texts = mutableListOf(html)
         if (html.contains("eval(function(p,a,c,k,e")) {
             runCatching { unpackPacked(html) }
@@ -311,6 +320,31 @@ class Javmixi : AnimeHttpSource() {
             }
         }
         return videos
+    }
+
+    /**
+     * DoodStream handshake: the embed page links
+     * `pass_md5/<hash>/<id>?token=<token>`; fetching it returns the
+     * stream base URL, and the playable URL is that base plus a random
+     * suffix and the token/expiry query.
+     */
+    private fun resolveDood(embedUrl: String, html: String, label: String?): List<Video> {
+        val match = PASS_MD5_REGEX.find(html)?.value ?: return emptyList()
+        val token = TOKEN_REGEX.find(match)?.groupValues?.get(1) ?: return emptyList()
+        val host = embedUrl.toHttpUrl().host
+        val passHeaders = headers.newBuilder()
+            .set("Referer", embedUrl)
+            .build()
+        val response = client.newCall(GET("https://$host/$match", passHeaders)).execute()
+        val base = response.body.string().trim()
+        if (!base.startsWith("http")) return emptyList()
+        val random = (1..10).map { RANDOM_CHARS[Random.nextInt(RANDOM_CHARS.length)] }
+            .joinToString("")
+        val url = base + random + "?token=" + token + "&expiry=" + System.currentTimeMillis()
+        val videoHeaders = headers.newBuilder()
+            .set("Referer", embedUrl)
+            .build()
+        return listOf(Video(url, label ?: host, url, videoHeaders))
     }
 
     /** Fetches an HLS master playlist and returns its variants as videos. */
@@ -407,5 +441,9 @@ class Javmixi : AnimeHttpSource() {
         private val STREAM_URL_REGEX = Regex("""https?://[^"'\s\\]+\.(?:m3u8|mp4)(?:\?[^"'\s\\]*)?""")
         private val RESOLUTION_REGEX = Regex("""(\d{3,4})p""")
         private val WORD_REGEX = Regex("""\w+""")
+        private val PASS_MD5_REGEX = Regex("""pass_md5/[^"'\s]+""")
+        private val TOKEN_REGEX = Regex("""[?&]token=([A-Za-z0-9]+)""")
+        private const val RANDOM_CHARS =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     }
 }
